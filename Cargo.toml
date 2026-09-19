@@ -1,0 +1,13 @@
+[package]
+name = "dotfiles-manager"
+version = "0.1.0"
+edition = "2021"
+description = "A Ratatui TUI for managing dotfiles symlinks, backups, and reloads"
+
+[dependencies]
+ratatui = "0.29"
+crossterm = "0.29"
+
+[profile.release]
+strip = true
+lto = true
