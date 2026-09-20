@@ -1,11 +1,13 @@
 //! dotfiles-manager — a Ratatui TUI for managing dotfiles symlinks.
 //!
 //! Phase 1: status dashboard, selective link/unlink, backup listing, and
-//! `hyprctl reload` integration.
+//! `hyprctl reload` integration. `doctor` adds a read-only system health
+//! report (see `src/doctor/`).
 
 mod app;
 mod backups;
 mod config;
+mod doctor;
 mod hypr;
 mod kitty;
 mod settings;
@@ -24,18 +26,53 @@ use ratatui::Terminal;
 
 use app::App;
 
+/// Exit code for a usage error, kept away from the doctor's 0/1/2 severities.
+const EX_USAGE: i32 = 64;
+
 fn main() -> io::Result<()> {
-    // Non-interactive escape hatch: `dotfiles-manager status` prints the
-    // dashboard to stdout and exits (handy for scripts and headless checks).
-    if std::env::args().nth(1).as_deref() == Some("status") {
-        print_status();
-        return Ok(());
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    match args.first().map(String::as_str) {
+        // Non-interactive escape hatch: `dotfiles-manager status` prints the
+        // dashboard to stdout and exits (handy for scripts and headless checks).
+        Some("status") => {
+            print_status();
+            return Ok(());
+        }
+        // Read-only system health report; exit code is the worst status.
+        Some("doctor") => return run_doctor(&args[1..]),
+        // Anything else falls through to the TUI, as it always has.
+        _ => {}
     }
 
     let mut terminal = setup_terminal()?;
     let result = run(&mut terminal);
     restore_terminal(&mut terminal)?;
     result
+}
+
+/// `dotfiles-manager doctor [--json]`: run the checks, print, exit 0/1/2.
+fn run_doctor(flags: &[String]) -> io::Result<()> {
+    let mut json = false;
+    for flag in flags {
+        match flag.as_str() {
+            "--json" => json = true,
+            other => {
+                eprintln!("doctor: unknown option `{other}` (expected --json)");
+                std::process::exit(EX_USAGE);
+            }
+        }
+    }
+
+    let checks = doctor::run_all();
+    if json {
+        doctor::report::print_json(&checks);
+    } else {
+        doctor::report::print_human(&checks);
+    }
+
+    // Flush explicitly: process::exit does not run stdout's destructor.
+    io::Write::flush(&mut io::stdout())?;
+    std::process::exit(doctor::worst(&checks).exit_code());
 }
 
 type Tui = Terminal<CrosstermBackend<Stdout>>;

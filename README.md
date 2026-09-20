@@ -42,11 +42,65 @@ trailing commas, and comments are preserved. Numbers render as sliders, bools as
 toggles, colors open the RGB picker. The same engine will drive Kitty (a
 whitespace `key value` dialect) and more.
 
+## System doctor (`doctor`) — freshness checks
+
+`dotfiles-manager doctor` prints a **read-only** health report for the machine:
+what is stale, what is silently broken, and how far behind the updates are. It
+never changes anything — no `pacman -Sy`/`-Syu`, no removals, no sudo, no
+timers touched. Where a remedy exists it is printed as a command **string** for
+you to run yourself.
+
+```sh
+cargo run -- doctor          # colourised report
+cargo run -- doctor --json   # machine-readable (for scripts / a waybar dot)
+```
+
+Exit code is the worst status found: **0** all ok · **1** any warn · **2** any
+problem (a bad option exits 64).
+
+Phase 1 covers the *freshness* group:
+
+| Check                  | Source                                                            | Thresholds             |
+| ---------------------- | ----------------------------------------------------------------- | ---------------------- |
+| last full upgrade      | newest `starting full system upgrade` in `/var/log/pacman.log`     | >14 d warn · >30 d red |
+| pending repo updates   | `checkupdates` (never touches the real sync db)                     | >100 warn              |
+| pending AUR updates    | `yay -Qua`                                                         | >100 warn              |
+| mirrorlist age         | mtime of `/etc/pacman.d/mirrorlist` + `reflector.timer`            | >30 d warn             |
+| reboot required        | `uname -r` vs `pacman -Q linux`, `/usr/lib/modules/<running>`, and `/proc/driver/nvidia/version` vs `nvidia-open-dkms` | any mismatch = red |
+| `.pacnew` files        | `find /etc -name '*.pacnew'`                                        | any = warn             |
+| orphan packages        | `pacman -Qdtq`                                                     | listed only — **never** auto-removable |
+| pacman cache size      | `du -sk /var/cache/pacman/pkg` + `paccache.timer`                   | >5 GiB warn            |
+| failed units           | `systemctl --failed`, `systemctl --user --failed`                   | any = red              |
+| boot time              | `systemd-analyze`                                                  | informational          |
+
+A missing tool, an unreadable file or a failed query degrades to **warn** with
+the reason — never to a silent "ok".
+
+### Layout
+
+`src/doctor/` keeps evidence-gathering, judgement and rendering apart:
+
+- `mod.rs` — `Status` / `Check` / `run_all()` and the command runner (explicit
+  argument lists, no shell, stdin closed; checks run on their own threads so the
+  two network queries overlap).
+- `freshness.rs` — one `fn() -> Check` per check, each delegating to a pure
+  `judge_*` function that takes plain strings/numbers, so all thresholds and
+  parsers are unit-tested against fixtures with no shelling out.
+- `time.rs` — pacman timestamp parsing and civil-date → epoch arithmetic (no
+  date crate).
+- `report.rs` — the colourised writer (respects `NO_COLOR` and non-TTY output)
+  and the hand-rolled JSON.
+
+Not yet implemented: the **Arch news** check (needs network + an RSS parser),
+config health, disk/stale detection and the `update` routine.
+
 ## Usage
 
 ```sh
-cargo run            # launch the TUI
-cargo run -- status  # print the dashboard as plain text (no TTY needed)
+cargo run                  # launch the TUI
+cargo run -- status        # print the dashboard as plain text (no TTY needed)
+cargo run -- doctor        # read-only system health report (exit 0/1/2)
+cargo run -- doctor --json # same, as JSON
 ```
 
 ### Keys
@@ -109,6 +163,9 @@ preview updates live as you slide.
 
 ## Roadmap
 
+- **Doctor** — config health (binaries/fonts/glyphs referenced by configs,
+  symlink sanity, expected daemons), disk/stale detection, Arch news, and an
+  `update` command that runs the Arch maintenance routine in the right order.
 - **Phase 2** — appearance editor (Hyprland colors/gaps/wallpaper, Waybar CSS
   themes, Kitty color schemes) with live preview.
 - **Phase 3** — git integration (sync status, pull + diff before apply).
