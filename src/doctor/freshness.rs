@@ -547,7 +547,7 @@ pub fn parse_boot_total(stdout: &str) -> Option<String> {
 // ---------------------------------------------------------------------------
 
 /// Age of a path's mtime in whole days.
-fn file_age_days(path: &Path, now: i64) -> Result<i64, String> {
+pub fn file_age_days(path: &Path, now: i64) -> Result<i64, String> {
     let meta = fs::metadata(path).map_err(|e| e.to_string())?;
     let mtime = meta.modified().map_err(|e| e.to_string())?;
     let secs = mtime

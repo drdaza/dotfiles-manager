@@ -11,9 +11,12 @@
 //! Later phases (config health, disk/stale, the `update` routine) add more
 //! modules alongside [`freshness`] and append them to [`run_all`].
 
+pub mod config_health;
 pub mod freshness;
+pub mod json;
 pub mod report;
 pub mod time;
+pub mod update;
 
 use std::io::ErrorKind;
 use std::path::PathBuf;
@@ -60,6 +63,10 @@ impl Status {
     }
 }
 
+/// Name of the group a check belongs to, used as a report heading.
+pub const GROUP_FRESHNESS: &str = "freshness";
+pub const GROUP_CONFIG_HEALTH: &str = "config health";
+
 /// The outcome of one check.
 pub struct Check {
     /// Human name, e.g. `"last full upgrade"`.
@@ -70,17 +77,26 @@ pub struct Check {
     pub detail: String,
     /// A command the *user* may choose to run. Phase 1 only displays it.
     pub fix: Option<String>,
+    /// Report section this check belongs to, e.g. [`GROUP_FRESHNESS`]. Set by
+    /// [`run_all`]; an individually-constructed check starts ungrouped.
+    pub group: &'static str,
 }
 
 impl Check {
     /// A check with no suggested command.
     pub fn new(name: &str, status: Status, detail: impl Into<String>) -> Check {
-        Check { name: name.to_string(), status, detail: detail.into(), fix: None }
+        Check { name: name.to_string(), status, detail: detail.into(), fix: None, group: "" }
     }
 
     /// Attach a suggested command (displayed, never executed).
     pub fn fix(mut self, cmd: &str) -> Check {
         self.fix = Some(cmd.to_string());
+        self
+    }
+
+    /// Place this check in a report section.
+    pub fn in_group(mut self, group: &'static str) -> Check {
+        self.group = group;
         self
     }
 
@@ -101,14 +117,13 @@ pub fn worst(checks: &[Check]) -> Status {
     checks.iter().map(|c| c.status).max().unwrap_or(Status::Ok)
 }
 
-/// Run every Phase 1 check and return the results in a stable order.
+/// The freshness group (section 1 of the design).
 ///
-/// Checks are independent reads, so they run on their own threads: the two that
-/// touch the network (`checkupdates`, `yay -Qua`) then cost wall-clock time
-/// once rather than in series. A check that panics is reported as a `Warn`
-/// instead of taking the process down.
-pub fn run_all() -> Vec<Check> {
-    let checks: &[(&str, fn() -> Check)] = &[
+/// The Arch-news item of that section lives in [`update`] instead: it needs the
+/// network, and it only matters immediately before an upgrade, which is exactly
+/// where `dotfiles-manager update` gates on it.
+fn freshness_group() -> &'static [(&'static str, fn() -> Check)] {
+    &[
         ("last full upgrade", freshness::last_full_upgrade),
         ("pending repo updates", freshness::pending_repo_updates),
         ("pending AUR updates", freshness::pending_aur_updates),
@@ -119,24 +134,59 @@ pub fn run_all() -> Vec<Check> {
         ("pacman cache size", freshness::pacman_cache_size),
         ("failed units", freshness::failed_units),
         ("boot time", freshness::boot_time),
-        // TODO(phase 1.5): Arch news — needs network + an RSS parser; show
-        // items newer than the last full upgrade, since those carry the
-        // manual-intervention notices that must be read before upgrading.
+    ]
+}
+
+/// The config-health group (section 2 of the design): "is what I wrote actually
+/// applied?" Every check here caught a real silent breakage on this machine.
+fn config_health_group() -> &'static [(&'static str, fn() -> Check)] {
+    &[
+        ("referenced binaries", config_health::referenced_binaries),
+        ("fonts resolve", config_health::fonts_resolve),
+        ("nerd font glyphs", config_health::nerd_font_glyphs),
+        ("hyprland config errors", config_health::hyprland_config_errors),
+        ("config files parse", config_health::config_files_parse),
+        ("symlink map", config_health::symlink_map),
+        ("user daemons", config_health::user_daemons),
+        ("idle/lock chain", config_health::idle_lock_chain),
+        ("monitor mode", config_health::monitor_mode),
+    ]
+}
+
+/// Run every check and return the results grouped, in a stable order.
+///
+/// Checks are independent reads, so they run on their own threads: the ones
+/// that touch the network (`checkupdates`, `yay -Qua`) or fork a handful of
+/// small processes (`fc-match` per font) then cost wall-clock time once rather
+/// than in series. A check that panics is reported as a `Warn` instead of
+/// taking the process down.
+pub fn run_all() -> Vec<Check> {
+    let groups: [(&'static str, &'static [(&'static str, fn() -> Check)]); 2] = [
+        (GROUP_FRESHNESS, freshness_group()),
+        (GROUP_CONFIG_HEALTH, config_health_group()),
     ];
 
     std::thread::scope(|scope| {
-        let handles: Vec<_> = checks
+        let handles: Vec<_> = groups
             .iter()
-            .map(|(name, f)| (*name, scope.spawn(*f)))
+            .flat_map(|(group, checks)| {
+                checks.iter().map(move |(name, f)| (*group, *name, scope.spawn(*f)))
+            })
             .collect();
         handles
             .into_iter()
-            .map(|(name, h)| {
+            .map(|(group, name, h)| {
                 h.join()
                     .unwrap_or_else(|_| Check::warn(name, "check panicked; skipped"))
+                    .in_group(group)
             })
             .collect()
     })
+}
+
+/// The group headings, in report order.
+pub fn group_order() -> [&'static str; 2] {
+    [GROUP_FRESHNESS, GROUP_CONFIG_HEALTH]
 }
 
 /// A finished external command.
@@ -206,12 +256,35 @@ pub fn run(bin: &str, args: &[&str]) -> Result<CmdOutput, CmdError> {
 /// Whether `bin` exists on `PATH` (used to tell "not installed" from "failed"
 /// before spending time on a slow command).
 pub fn have(bin: &str) -> bool {
-    let Ok(path) = std::env::var("PATH") else {
-        return false;
-    };
+    which(bin).is_some()
+}
+
+/// Resolve `bin` against `PATH`, requiring the execute bit.
+///
+/// `PATH` order is honoured, so this answers the same question the shell would:
+/// "is there something here that would actually run?" A non-executable file of
+/// the right name is *not* a match — that is precisely the failure mode a stale
+/// bind has (the AppImage was deleted, a same-named leftover was not).
+pub fn which(bin: &str) -> Option<PathBuf> {
+    if bin.contains('/') {
+        let p = PathBuf::from(bin);
+        return is_executable_file(&p).then_some(p);
+    }
+    let path = std::env::var("PATH").ok()?;
     path.split(':')
         .filter(|dir| !dir.is_empty())
-        .any(|dir| PathBuf::from(dir).join(bin).is_file())
+        .map(|dir| PathBuf::from(dir).join(bin))
+        .find(|p| is_executable_file(p))
+}
+
+/// Whether `path` is a regular file (after following links) with any execute
+/// bit set.
+pub fn is_executable_file(path: &std::path::Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    match std::fs::metadata(path) {
+        Ok(meta) => meta.is_file() && meta.permissions().mode() & 0o111 != 0,
+        Err(_) => false,
+    }
 }
 
 #[cfg(test)]

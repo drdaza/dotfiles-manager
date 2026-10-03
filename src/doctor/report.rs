@@ -8,7 +8,7 @@ use std::io::IsTerminal;
 
 use crossterm::style::{style, Color, Stylize};
 
-use super::{worst, Check, Status};
+use super::{group_order, worst, Check, Status};
 
 /// Colour for a status, in the palette the rest of the TUI uses.
 fn colour(status: Status) -> Color {
@@ -38,20 +38,39 @@ pub fn colour_enabled() -> bool {
     std::io::stdout().is_terminal() && std::env::var_os("NO_COLOR").is_none()
 }
 
-/// Print the human-readable report.
+/// The group headings present in `checks`, in report order, with any unknown
+/// group appended so a check can never be dropped from the report.
+pub fn groups_present(checks: &[Check]) -> Vec<&'static str> {
+    let mut out: Vec<&'static str> =
+        group_order().into_iter().filter(|g| checks.iter().any(|c| c.group == *g)).collect();
+    for c in checks {
+        if !out.contains(&c.group) {
+            out.push(c.group);
+        }
+    }
+    out
+}
+
+/// Print the human-readable report, one section per group.
 pub fn print_human(checks: &[Check]) {
     let on = colour_enabled();
     let width = checks.iter().map(|c| c.name.chars().count()).max().unwrap_or(0);
 
-    println!("{}", if on { "System doctor — freshness".bold().to_string() } else { "System doctor — freshness".to_string() });
-    println!();
-    for c in checks {
-        let glyph = paint(c.status.glyph(), colour(c.status), false, on);
-        println!("  {glyph} {:<width$}  {}", c.name, c.detail, width = width);
-        if let Some(fix) = &c.fix {
-            // A suggestion, not an action: Phase 1 never runs it.
-            let label = paint("fix", Color::DarkGrey, false, on);
-            println!("    {:<width$}  {label}: {fix}", "", width = width);
+    let title = "System doctor";
+    println!("{}", if on { title.bold().to_string() } else { title.to_string() });
+
+    for group in groups_present(checks) {
+        let heading = if group.is_empty() { "other" } else { group };
+        println!();
+        println!("  {}", paint(heading, Color::Cyan, true, on));
+        for c in checks.iter().filter(|c| c.group == group) {
+            let glyph = paint(c.status.glyph(), colour(c.status), false, on);
+            println!("  {glyph} {:<width$}  {}", c.name, c.detail, width = width);
+            if let Some(fix) = &c.fix {
+                // A suggestion, not an action: the doctor never runs it.
+                let label = paint("fix", Color::DarkGrey, false, on);
+                println!("    {:<width$}  {label}: {fix}", "", width = width);
+            }
         }
     }
 
@@ -65,7 +84,10 @@ pub fn print_human(checks: &[Check]) {
         problem,
         paint(overall.label(), colour(overall), true, on)
     );
-    println!("(read-only report; nothing was changed. Arch-news check: not yet implemented.)");
+    println!(
+        "(read-only report; nothing was changed. Arch news is checked by \
+         `dotfiles-manager update`, which needs the network.)"
+    );
 }
 
 /// Counts per status.
@@ -88,9 +110,12 @@ pub fn print_json(checks: &[Check]) {
             Some(f) => format!("\"{}\"", escape(f)),
             None => "null".to_string(),
         };
+        // `group` is additive: every field Phase 1 emitted is still here, in
+        // the same place, so existing consumers keep working.
         println!(
-            "    {{\"name\": \"{}\", \"status\": \"{}\", \"detail\": \"{}\", \"fix\": {fix}}}{comma}",
+            "    {{\"name\": \"{}\", \"group\": \"{}\", \"status\": \"{}\", \"detail\": \"{}\", \"fix\": {fix}}}{comma}",
             escape(&c.name),
+            escape(c.group),
             c.status.label(),
             escape(&c.detail),
         );
@@ -140,6 +165,26 @@ mod tests {
         ];
         assert_eq!(tally(&checks), (1, 2, 1));
         assert_eq!(worst(&checks), Status::Problem);
+    }
+
+    #[test]
+    fn groups_are_ordered_and_never_drop_a_check() {
+        use super::super::{GROUP_CONFIG_HEALTH, GROUP_FRESHNESS};
+        let checks = vec![
+            Check::ok("a", "").in_group(GROUP_CONFIG_HEALTH),
+            Check::ok("b", "").in_group(GROUP_FRESHNESS),
+            Check::ok("c", "").in_group("experimental"),
+        ];
+        // Known groups come in report order; an unknown one is appended.
+        assert_eq!(groups_present(&checks), vec![GROUP_FRESHNESS, GROUP_CONFIG_HEALTH, "experimental"]);
+        // An empty set of groups is still safe.
+        assert!(groups_present(&[]).is_empty());
+        // Every check lands in exactly one printed section.
+        let total: usize = groups_present(&checks)
+            .iter()
+            .map(|g| checks.iter().filter(|c| c.group == *g).count())
+            .sum();
+        assert_eq!(total, checks.len());
     }
 
     #[test]

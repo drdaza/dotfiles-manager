@@ -40,6 +40,9 @@ fn main() -> io::Result<()> {
         }
         // Read-only system health report; exit code is the worst status.
         Some("doctor") => return run_doctor(&args[1..]),
+        // The Arch maintenance routine: the one subcommand that may run a
+        // privileged command, and only after an explicit y per step.
+        Some("update") => return run_update(&args[1..]),
         // Anything else falls through to the TUI, as it always has.
         _ => {}
     }
@@ -73,6 +76,24 @@ fn run_doctor(flags: &[String]) -> io::Result<()> {
     // Flush explicitly: process::exit does not run stdout's destructor.
     io::Write::flush(&mut io::stdout())?;
     std::process::exit(doctor::worst(&checks).exit_code());
+}
+
+/// `dotfiles-manager update [--dry-run] [--yes]`.
+fn run_update(flags: &[String]) -> io::Result<()> {
+    let mut opts = doctor::update::Options { dry_run: false, assume_yes: false };
+    for flag in flags {
+        match flag.as_str() {
+            "--dry-run" | "-n" => opts.dry_run = true,
+            "--yes" | "-y" => opts.assume_yes = true,
+            other => {
+                eprintln!("update: unknown option `{other}` (expected --dry-run, --yes)");
+                std::process::exit(EX_USAGE);
+            }
+        }
+    }
+    let code = doctor::update::run_update(&opts);
+    io::Write::flush(&mut io::stdout())?;
+    std::process::exit(code);
 }
 
 type Tui = Terminal<CrosstermBackend<Stdout>>;
