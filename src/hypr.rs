@@ -4,11 +4,10 @@
 //! Edits the Lua table in `config/hypr/hypr-conf/general.lua` with targeted
 //! line rewrites: numeric fields keep their exact in-place formatting, and the
 //! `active_border` / `inactive_border` lines are regenerated in the repo's
-//! style. Changes are applied live with `hyprctl reload`.
+//! style. Going live is the caller's job (see `look.rs`).
 
 use std::fs;
 use std::path::PathBuf;
-use std::process::Command;
 
 use crate::config::dotfiles_dir;
 
@@ -17,42 +16,21 @@ fn general_path() -> PathBuf {
     dotfiles_dir().join("config/hypr/hypr-conf/general.lua")
 }
 
-/// An editable numeric field and its allowed range.
+/// A plain numeric line of `general.lua`, rewritten in place.
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub enum NumField {
+enum NumField {
     GapsIn,
     GapsOut,
     BorderSize,
-    Angle,
 }
 
 impl NumField {
     /// The Lua key this field maps to.
-    pub fn key(self) -> &'static str {
+    fn key(self) -> &'static str {
         match self {
             NumField::GapsIn => "gaps_in",
             NumField::GapsOut => "gaps_out",
             NumField::BorderSize => "border_size",
-            NumField::Angle => "angle",
-        }
-    }
-
-    /// Human label for the UI.
-    pub fn label(self) -> &'static str {
-        match self {
-            NumField::GapsIn => "gaps in",
-            NumField::GapsOut => "gaps out",
-            NumField::BorderSize => "border size",
-            NumField::Angle => "gradient angle",
-        }
-    }
-
-    /// Inclusive max value (min is always 0).
-    pub fn max(self) -> i64 {
-        match self {
-            NumField::GapsIn | NumField::GapsOut => 200,
-            NumField::BorderSize => 20,
-            NumField::Angle => 360,
         }
     }
 }
@@ -132,23 +110,11 @@ pub struct General {
 
 impl General {
     /// Read a numeric field's current value.
-    pub fn get(&self, field: NumField) -> i64 {
+    fn get(&self, field: NumField) -> i64 {
         match field {
             NumField::GapsIn => self.gaps_in,
             NumField::GapsOut => self.gaps_out,
             NumField::BorderSize => self.border_size,
-            NumField::Angle => self.active_angle,
-        }
-    }
-
-    /// Set a numeric field's value (clamped to range).
-    pub fn set(&mut self, field: NumField, value: i64) {
-        let v = value.clamp(0, field.max());
-        match field {
-            NumField::GapsIn => self.gaps_in = v,
-            NumField::GapsOut => self.gaps_out = v,
-            NumField::BorderSize => self.border_size = v,
-            NumField::Angle => self.active_angle = v,
         }
     }
 }
@@ -179,8 +145,8 @@ pub fn read() -> Result<General, String> {
     })
 }
 
-/// Write all editable fields back to `general.lua` and reload Hyprland.
-pub fn apply(g: &General) -> Result<String, String> {
+/// Write all editable fields back to `general.lua`.
+pub fn write(g: &General) -> Result<(), String> {
     let path = general_path();
     let text = fs::read_to_string(&path).map_err(|e| format!("read general.lua: {e}"))?;
 
@@ -206,12 +172,7 @@ pub fn apply(g: &General) -> Result<String, String> {
     if text.ends_with('\n') {
         body.push('\n');
     }
-    fs::write(&path, body).map_err(|e| format!("write general.lua: {e}"))?;
-
-    match reload() {
-        Ok(()) => Ok("applied (hyprctl reload OK)".into()),
-        Err(e) => Ok(format!("saved, but reload failed: {e}")),
-    }
+    fs::write(&path, body).map_err(|e| format!("write general.lua: {e}"))
 }
 
 /// Build the value part of the `active_border` line (the `{ colors … }` table).
@@ -223,15 +184,6 @@ fn active_value(g: &General) -> String {
         .collect::<Vec<_>>()
         .join(", ");
     format!(" {{ colors = {{ {colors} }}, angle = {} }},", g.active_angle)
-}
-
-/// Run `hyprctl reload`.
-fn reload() -> Result<(), String> {
-    match Command::new("hyprctl").arg("reload").output() {
-        Ok(out) if out.status.success() => Ok(()),
-        Ok(out) => Err(String::from_utf8_lossy(&out.stderr).trim().to_string()),
-        Err(e) => Err(e.to_string()),
-    }
 }
 
 /// Whether a line's first `key = ...` assignment is for `key`.
@@ -278,11 +230,15 @@ fn replace_int_after_eq(line: &str, value: i64) -> String {
     format!("{prefix}{lead_ws}{value}{trailing}")
 }
 
-/// Keep the line's prefix through `=` and replace everything after it.
+/// Keep the line's prefix through `=` and replace the value after it,
+/// keeping a trailing `-- comment` at its original column.
 fn rebuild_after_eq(line: &str, value: &str) -> String {
-    match line.find('=') {
-        Some(i) => format!("{}{}", &line[..=i], value),
-        None => line.to_string(),
+    let Some(i) = line.find('=') else { return line.to_string() };
+    let new = format!("{}{}", &line[..=i], value);
+    match line[i..].find("--").map(|c| c + i) {
+        Some(c) if new.len() < c => format!("{new:<c$}{}", &line[c..]),
+        Some(c) => format!("{new} {}", &line[c..]),
+        None => new,
     }
 }
 
@@ -311,6 +267,15 @@ fn all_rgba(s: &str) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rebuild_keeps_trailing_comment_column() {
+        let line = "    inactive_border = \"rgba(45475aff)\",      -- Mocha surface1";
+        assert_eq!(rebuild_after_eq(line, " \"rgba(000000ff)\","), line.replace("45475aff", "000000ff"));
+        // A longer value pushes the comment right instead of eating it.
+        let short = "    x = 1, -- note";
+        assert_eq!(rebuild_after_eq(short, " 12345,"), "    x = 12345, -- note");
+    }
 
     const SAMPLE: &str = "\
 hl.config({

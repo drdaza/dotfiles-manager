@@ -6,16 +6,22 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, List, ListItem, ListState, Paragraph, Tabs};
 use ratatui::Frame;
 
-use crate::app::{App, HyprRow, Tab};
+use crate::app::{App, Tab};
 use crate::config::LinkStatus;
-use crate::hypr::{General, Rgba};
-use crate::settings::Value;
+use crate::hypr::Rgba;
+use crate::look::{Field, FieldValue, Kind, Row};
+use crate::preview;
+
+use ratatui_image::StatefulImage;
 
 /// Width of the value bars in the Hyprland editor.
-const BAR_WIDTH: usize = 20;
+const BAR_WIDTH: usize = 16;
+/// Largest preview canvas, in pixels (keeps re-rendering quick).
+const PREVIEW_MAX: (u32, u32) = (2400, 1600);
 
-/// Draw the whole UI for one frame.
-pub fn draw(f: &mut Frame, app: &App) {
+/// Draw the whole UI for one frame. Takes `&mut` only so the wallpaper
+/// preview can encode itself to the area it's given; nothing else mutates.
+pub fn draw(f: &mut Frame, app: &mut App) {
     let chunks = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
@@ -31,6 +37,7 @@ pub fn draw(f: &mut Frame, app: &App) {
         Tab::Backups => draw_backups(f, app, chunks[1]),
         Tab::Appearance => draw_appearance(f, app, chunks[1]),
         Tab::Hyprland => draw_hyprland(f, app, chunks[1]),
+        Tab::Wallpapers => draw_wallpapers(f, app, chunks[1]),
     }
     draw_status_bar(f, app, chunks[2]);
 }
@@ -41,12 +48,14 @@ fn draw_tabs(f: &mut Frame, app: &App, area: Rect) {
         Line::from(" Backups "),
         Line::from(" Appearance "),
         Line::from(" Hyprland "),
+        Line::from(" Wallpapers "),
     ];
     let selected = match app.tab {
         Tab::Configs => 0,
         Tab::Backups => 1,
         Tab::Appearance => 2,
         Tab::Hyprland => 3,
+        Tab::Wallpapers => 4,
     };
     let tabs = Tabs::new(titles)
         .block(Block::default().borders(Borders::ALL).title(" dotfiles-manager "))
@@ -208,60 +217,73 @@ fn hex((r, g, b): (u8, u8, u8)) -> String {
     format!("#{r:02x}{g:02x}{b:02x}")
 }
 
-/// The dark base the preview blends translucent colors over.
+/// The dark base swatches blend translucent colors over.
 const PREVIEW_BASE: (u8, u8, u8) = (0x16, 0x16, 0x1e);
-/// The mock window's interior fill.
-const PREVIEW_FILL: (u8, u8, u8) = (0x26, 0x26, 0x33);
 
-fn draw_hyprland(f: &mut Frame, app: &App, area: Rect) {
-    let Some(g) = &app.hypr_work else {
-        let p = Paragraph::new("Could not read general.lua.")
+fn draw_hyprland(f: &mut Frame, app: &mut App, area: Rect) {
+    if app.look.is_none() {
+        let p = Paragraph::new("Could not read hypr-conf/general.lua.")
             .block(Block::default().borders(Borders::ALL).title(" Hyprland "))
             .style(Style::default().fg(Color::Red));
         f.render_widget(p, area);
         return;
-    };
+    }
 
     let cols = Layout::default()
         .direction(Direction::Horizontal)
-        .constraints([Constraint::Percentage(48), Constraint::Percentage(52)])
+        .constraints([Constraint::Percentage(40), Constraint::Percentage(60)])
         .split(area);
 
-    // The picker needs more room than the plain hint box.
+    // The picker needs more room than the help box.
     let detail_h = if app.editing_color { 7 } else { 5 };
     let left = Layout::default()
         .direction(Direction::Vertical)
         .constraints([Constraint::Min(1), Constraint::Length(detail_h)])
         .split(cols[0]);
 
-    draw_hypr_rows(f, app, g, left[0]);
-    draw_hypr_detail(f, app, g, left[1]);
-    draw_hypr_preview(f, g, cols[1]);
+    draw_look_rows(f, app, left[0]);
+    draw_look_detail(f, app, left[1]);
+    draw_look_preview(f, app, cols[1]);
 }
 
-/// Left column: the list of editable settings (numbers and color swatches).
-fn draw_hypr_rows(f: &mut Frame, app: &App, g: &General, area: Rect) {
-    let items: Vec<ListItem> = app
-        .hypr_rows()
-        .iter()
+/// A field value as comparable text (to mark rows changed since the last save).
+fn value_text(v: &Option<FieldValue>) -> String {
+    match v {
+        Some(FieldValue::Num(n)) => format!("{n:.4}"),
+        Some(FieldValue::Bool(b)) => b.to_string(),
+        Some(FieldValue::Color(c)) => c.to_lua(),
+        Some(FieldValue::Choice(c)) => c.clone(),
+        None => String::new(),
+    }
+}
+
+/// Left column: grouped settings, each drawn by its kind.
+fn draw_look_rows(f: &mut Frame, app: &App, area: Rect) {
+    let Some(look) = &app.look else { return };
+    let items: Vec<ListItem> = look
+        .rows()
+        .into_iter()
         .map(|row| match row {
-            HyprRow::Header(name) => ListItem::new(Line::from(Span::styled(
+            Row::Header(name) => ListItem::new(Line::from(Span::styled(
                 format!("▸ {name}"),
                 Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD),
             ))),
-            HyprRow::Num(field) => {
-                let value = g.get(*field);
-                ListItem::new(num_line(field.label(), value, field.max()))
+            Row::Field(field) => {
+                let value = look.get(field);
+                let saved = app.look_saved.as_ref().and_then(|s| s.get(field));
+                let changed = value_text(&value) != value_text(&saved);
+                ListItem::new(field_line(field, value, changed))
             }
-            HyprRow::ActiveColor(i) => ListItem::new(color_row(&format!("active color {}", i + 1), g.active_colors[*i])),
-            HyprRow::Inactive => ListItem::new(color_row("inactive border", g.inactive)),
-            HyprRow::Generic(i) => ListItem::new(generic_line(&app.hypr_settings[*i].key, &app.hypr_settings[*i].value)),
         })
         .collect();
 
-    let dirty = if app.hypr_dirty() { " ● modified" } else { "" };
+    let mut title = String::from(" Hyprland look");
+    if app.look_dirty() {
+        title.push_str(" ● unsaved");
+    }
+    title.push_str(if app.live { " · live " } else { " · preview only " });
     let list = List::new(items)
-        .block(Block::default().borders(Borders::ALL).title(format!(" general{dirty} ")))
+        .block(Block::default().borders(Borders::ALL).title(title))
         .highlight_style(Style::default().add_modifier(Modifier::REVERSED))
         .highlight_symbol("▶ ");
     let mut state = ListState::default();
@@ -269,67 +291,110 @@ fn draw_hypr_rows(f: &mut Frame, app: &App, g: &General, area: Rect) {
     f.render_stateful_widget(list, area, &mut state);
 }
 
-/// One color row: label, a solid swatch, and the rgba token.
-fn color_row(label: &str, c: Rgba) -> Line<'static> {
-    Line::from(vec![
-        Span::styled(format!("{label:<18}"), Style::default().add_modifier(Modifier::BOLD)),
-        Span::styled("  ", Style::default().bg(blend(c, PREVIEW_BASE))),
-        Span::styled(format!(" {}", c.to_lua()), Style::default().fg(Color::DarkGray)),
-    ])
-}
-
-/// A numeric row with a proportional bar (value over `max`).
-fn num_line(label: &str, value: i64, max: i64) -> Line<'static> {
-    let filled = (((value as f64 / max as f64) * BAR_WIDTH as f64).round() as usize).min(BAR_WIDTH);
-    let bar: String = "█".repeat(filled) + &"░".repeat(BAR_WIDTH - filled);
-    Line::from(vec![
-        Span::styled(format!("{label:<18}"), Style::default().add_modifier(Modifier::BOLD)),
-        Span::styled(format!("{value:>5} "), Style::default().fg(Color::Cyan)),
-        Span::styled(bar, Style::default().fg(Color::Blue)),
-    ])
-}
-
-/// A generic setting row, rendered by value type.
-fn generic_line(key: &str, value: &Value) -> Line<'static> {
-    let label = Span::styled(format!("{key:<18}"), Style::default().add_modifier(Modifier::BOLD));
-    match value {
-        Value::Int(n) => Line::from(vec![label, Span::styled(n.to_string(), Style::default().fg(Color::Cyan))]),
-        Value::Float(f) => {
-            let filled = ((f.clamp(0.0, 1.0) * BAR_WIDTH as f64).round() as usize).min(BAR_WIDTH);
-            let bar: String = "█".repeat(filled) + &"░".repeat(BAR_WIDTH - filled);
-            Line::from(vec![
-                label,
-                Span::styled(format!("{f:>5.2} "), Style::default().fg(Color::Cyan)),
-                Span::styled(bar, Style::default().fg(Color::Blue)),
-            ])
+/// One field row: label, then a widget for its kind. `changed` marks edits
+/// not yet kept.
+fn field_line(field: Field, value: Option<FieldValue>, changed: bool) -> Line<'static> {
+    let mark = if changed { Span::styled("•", Style::default().fg(Color::Yellow)) } else { Span::raw(" ") };
+    let label = Span::styled(format!("{:<16}", field.label()), Style::default().add_modifier(Modifier::BOLD));
+    let mut spans = vec![mark, label];
+    match (field.kind(), value) {
+        (Kind::Num { min, max, .. }, Some(FieldValue::Num(v))) => {
+            let text = match field {
+                Field::AnimDuration => format!("{:>4.0}%", v * 100.0),
+                Field::ActiveOpacity | Field::InactiveOpacity | Field::BlurVibrancy => format!("{v:>5.2}"),
+                _ => format!("{v:>5.0}"),
+            };
+            let frac = ((v - min) / (max - min)).clamp(0.0, 1.0);
+            let filled = (frac * BAR_WIDTH as f64).round() as usize;
+            spans.push(Span::styled(format!("{text} "), Style::default().fg(Color::Cyan)));
+            spans.push(Span::styled("█".repeat(filled), Style::default().fg(Color::Blue)));
+            spans.push(Span::styled("░".repeat(BAR_WIDTH - filled), Style::default().fg(Color::DarkGray)));
         }
-        Value::Bool(b) => {
-            let (txt, col) = if *b { ("● on", Color::Green) } else { ("○ off", Color::DarkGray) };
-            Line::from(vec![label, Span::styled(txt, Style::default().fg(col))])
+        (_, Some(FieldValue::Bool(b))) => {
+            let (txt, col) = if b { ("● on", Color::Green) } else { ("○ off", Color::DarkGray) };
+            spans.push(Span::styled(txt, Style::default().fg(col)));
         }
-        Value::Color(c) => color_row(key, *c),
-        Value::Text(t) => Line::from(vec![label, Span::styled(t.clone(), Style::default().fg(Color::DarkGray))]),
+        (_, Some(FieldValue::Color(c))) => {
+            spans.push(Span::styled("    ", Style::default().bg(blend(c, PREVIEW_BASE))));
+            spans.push(Span::styled(format!(" {}", c.to_lua()), Style::default().fg(Color::DarkGray)));
+        }
+        (_, Some(FieldValue::Choice(c))) => {
+            let c = if c.is_empty() { "default".to_string() } else { c };
+            spans.push(Span::styled(format!("‹ {c} ›"), Style::default().fg(Color::Cyan)));
+        }
+        _ => {}
     }
+    Line::from(spans)
 }
 
-/// Left column bottom: the RGB picker (when editing a color) or a hint.
-fn draw_hypr_detail(f: &mut Frame, app: &App, _g: &General, area: Rect) {
-    let color = app.current_color();
-
+/// Left column bottom: the RGB picker while editing a color, otherwise what
+/// the highlighted setting does.
+fn draw_look_detail(f: &mut Frame, app: &App, area: Rect) {
     if app.editing_color {
-        if let Some(c) = color {
+        if let Some(c) = app.current_color() {
             draw_rgb_picker(f, app.color_channel, c, area);
             return;
         }
     }
-
+    let (title, help) = match app.current_field() {
+        Some(field) => (format!(" {} ", field.label()), field.help()),
+        None => (" help ".into(), ""),
+    };
+    let how = if app.live {
+        "Changes show on your desktop right away · a keep · z revert"
+    } else {
+        "Live is off: changes only show in the preview · t turns it on"
+    };
     let lines = vec![
-        Line::from(Span::styled("Enter: edit highlighted color", Style::default().fg(Color::Gray))),
-        Line::from(Span::styled("Right panel previews changes live.", Style::default().fg(Color::DarkGray))),
-        Line::from(Span::styled("a: apply to Hyprland (writes + reloads)", Style::default().fg(Color::DarkGray))),
+        Line::from(Span::styled(help, Style::default().fg(Color::Gray))),
+        Line::from(""),
+        Line::from(Span::styled(how, Style::default().fg(Color::DarkGray))),
     ];
-    let block = Block::default().borders(Borders::ALL).title(" edit ");
-    f.render_widget(Paragraph::new(lines).block(block), area);
+    let block = Block::default().borders(Borders::ALL).title(title);
+    f.render_widget(Paragraph::new(lines).wrap(ratatui::widgets::Wrap { trim: true }).block(block), area);
+}
+
+/// Right column: the look rendered at real pixel size over the wallpaper.
+/// Re-rendered only when an input changes (look, size, wallpaper, theme).
+fn draw_look_preview(f: &mut Frame, app: &mut App, area: Rect) {
+    let block = Block::default().borders(Borders::ALL).title(" Preview — real pixel size ");
+    let inner = block.inner(area);
+    f.render_widget(block, area);
+    let Some(look) = &app.look else { return };
+    if inner.width < 4 || inner.height < 2 {
+        return;
+    }
+
+    let (fw, fh) = app.picker.font_size();
+    let w = (inner.width as u32 * fw as u32).min(PREVIEW_MAX.0);
+    let h = (inner.height as u32 * fh as u32).min(PREVIEW_MAX.1);
+
+    // The wallpaper scaled to the canvas, cached across edits.
+    let wall = app.desktop_wallpaper();
+    let bg_key = wall.as_ref().map(|p| format!("{}:{w}x{h}", p.display()));
+    if let (Some(path), Some(key)) = (&wall, &bg_key) {
+        if app.look_bg.as_ref().map(|(k, _)| k) != Some(key) {
+            if let Some(Ok(img)) = app.thumbs.get(path) {
+                app.look_bg = Some((key.clone(), preview::cover(img, w, h)));
+            }
+        }
+    }
+    let bg = app.look_bg.as_ref().filter(|(k, _)| Some(k) == bg_key.as_ref()).map(|(_, img)| img);
+
+    let key = format!(
+        "{}|{w}x{h}|{}|{}",
+        look.to_lua(),
+        bg.map(|_| bg_key.as_deref().unwrap_or("")).unwrap_or("none"),
+        app.current_theme.as_deref().unwrap_or("")
+    );
+    if app.look_img.as_ref().map(|(k, _)| k) != Some(&key) {
+        let img = preview::render(look, bg, app.palette.as_ref(), w, h);
+        let proto = app.picker.new_resize_protocol(image::DynamicImage::ImageRgba8(img));
+        app.look_img = Some((key, proto));
+    }
+    if let Some((_, proto)) = app.look_img.as_mut() {
+        f.render_stateful_widget(StatefulImage::default(), inner, proto);
+    }
 }
 
 /// A painted RGB(A) picker: one gradient slider bar per channel showing the
@@ -415,102 +480,12 @@ fn luminance(r: u8, g: u8, b: u8) -> f64 {
     0.299 * r as f64 + 0.587 * g as f64 + 0.114 * b as f64
 }
 
-/// Right column: a live mock-window preview painted from the working values —
-/// active (gradient) and inactive windows, outer margin = gaps_out, the gap
-/// between them = gaps_in, border thickness = border_size.
-fn draw_hypr_preview(f: &mut Frame, g: &General, area: Rect) {
-    let block = Block::default().borders(Borders::ALL).title(" Live preview ");
-    let inner = block.inner(area);
-    f.render_widget(block, area);
-    if inner.width < 8 || inner.height < 5 {
-        return;
-    }
-
-    // Scale Hyprland's pixel values down to terminal cells (indicative, not 1:1).
-    let margin = (g.gaps_out as u16 / 8).min(inner.width / 4).min(inner.height / 4);
-    let region = Rect {
-        x: inner.x + margin,
-        y: inner.y + margin,
-        width: inner.width.saturating_sub(2 * margin),
-        height: inner.height.saturating_sub(2 * margin),
-    };
-    if region.width < 6 || region.height < 3 {
-        return;
-    }
-    let gap_in = (g.gaps_in as u16 / 4).clamp(1, region.width / 3);
-    let left_w = (region.width - gap_in) / 2;
-    let right_w = region.width - gap_in - left_w;
-    let bt = (g.border_size as u16).min(3);
-
-    let active = Rect { x: region.x, y: region.y, width: left_w, height: region.height };
-    let inactive = Rect { x: region.x + left_w + gap_in, y: region.y, width: right_w, height: region.height };
-
-    let buf = f.buffer_mut();
-    // Background fill (represents the wallpaper/desktop).
-    for y in inner.top()..inner.bottom() {
-        for x in inner.left()..inner.right() {
-            set_cell(buf, x, y, Color::Rgb(PREVIEW_BASE.0, PREVIEW_BASE.1, PREVIEW_BASE.2));
-        }
-    }
-
-    // Active window: gradient border.
-    paint_window(buf, active, bt, |x, y| {
-        let t = gradient_t(active, x, y, g.active_angle);
-        blend(sample_gradient(&g.active_colors, t), PREVIEW_BASE)
-    });
-    // Inactive window: solid border.
-    let inactive_col = blend(g.inactive, PREVIEW_BASE);
-    paint_window(buf, inactive, bt, |_, _| inactive_col);
-}
-
-/// Paint a window rectangle: a `bt`-thick border (via `border`) around the fill.
-fn paint_window(buf: &mut ratatui::buffer::Buffer, r: Rect, bt: u16, border: impl Fn(u16, u16) -> Color) {
-    let fill = Color::Rgb(PREVIEW_FILL.0, PREVIEW_FILL.1, PREVIEW_FILL.2);
-    for y in r.top()..r.bottom() {
-        for x in r.left()..r.right() {
-            let on_border = bt > 0
-                && (x < r.left() + bt || x >= r.right().saturating_sub(bt)
-                    || y < r.top() + bt || y >= r.bottom().saturating_sub(bt));
-            let color = if on_border { border(x, y) } else { fill };
-            set_cell(buf, x, y, color);
-        }
-    }
-}
-
 /// Set a single cell to a solid background color.
 fn set_cell(buf: &mut ratatui::buffer::Buffer, x: u16, y: u16, color: Color) {
     if let Some(cell) = buf.cell_mut((x, y)) {
         cell.set_symbol(" ");
         cell.set_bg(color);
     }
-}
-
-/// Gradient position 0..1 for a cell, biased by the gradient angle
-/// (0°→horizontal, 90°→vertical, in between→diagonal).
-fn gradient_t(r: Rect, x: u16, y: u16, angle: i64) -> f64 {
-    let px = (x - r.left()) as f64 / (r.width.max(2) - 1) as f64;
-    let py = (y - r.top()) as f64 / (r.height.max(2) - 1) as f64;
-    let f = (angle.clamp(0, 90) as f64) / 90.0;
-    px * (1.0 - f) + py * f
-}
-
-/// Sample a multi-stop gradient at position `t` (0..1).
-fn sample_gradient(colors: &[Rgba], t: f64) -> Rgba {
-    match colors.len() {
-        0 => Rgba { r: 0, g: 0, b: 0, a: 0xff },
-        1 => colors[0],
-        n => {
-            let seg = t.clamp(0.0, 1.0) * (n - 1) as f64;
-            let i = (seg.floor() as usize).min(n - 2);
-            lerp(colors[i], colors[i + 1], seg - i as f64)
-        }
-    }
-}
-
-/// Linear interpolation between two colors.
-fn lerp(a: Rgba, b: Rgba, f: f64) -> Rgba {
-    let mix = |x: u8, y: u8| (x as f64 + (y as f64 - x as f64) * f).round() as u8;
-    Rgba { r: mix(a.r, b.r), g: mix(a.g, b.g), b: mix(a.b, b.b), a: mix(a.a, b.a) }
 }
 
 /// Blend a translucent color over an opaque base, yielding RGB components.
@@ -524,6 +499,92 @@ fn blend_rgb(c: Rgba, base: (u8, u8, u8)) -> (u8, u8, u8) {
 fn blend(c: Rgba, base: (u8, u8, u8)) -> Color {
     let (r, g, b) = blend_rgb(c, base);
     Color::Rgb(r, g, b)
+}
+
+fn draw_wallpapers(f: &mut Frame, app: &mut App, area: Rect) {
+    let cols = Layout::default()
+        .direction(Direction::Horizontal)
+        .constraints([Constraint::Percentage(46), Constraint::Percentage(54)])
+        .split(area);
+
+    let monitor = app.target_monitor().unwrap_or("no monitor").to_string();
+
+    // Left: wallpaper list. ● marks the target monitor's current wallpaper
+    // (○ = shown on another monitor); a dim "→ name" previews normalization.
+    let items: Vec<ListItem> = app
+        .wallpapers
+        .iter()
+        .map(|w| {
+            let on = app.wp_current.get(&w.path);
+            let here = on.is_some_and(|m| m.contains(&monitor));
+            let (marker, style) = match (here, on.is_some()) {
+                (true, _) => ("● ", Style::default().fg(Color::Green).add_modifier(Modifier::BOLD)),
+                (false, true) => ("○ ", Style::default().fg(Color::Green)),
+                _ => ("  ", Style::default()),
+            };
+            let mut spans = vec![
+                Span::styled(marker, Style::default().fg(Color::Green)),
+                Span::styled(w.name.clone(), style),
+            ];
+            if let Some(to) = app.renamed_to(&w.name) {
+                spans.push(Span::styled(format!("  → {to}"), Style::default().fg(Color::DarkGray)));
+            }
+            ListItem::new(Line::from(spans))
+        })
+        .collect();
+
+    let title = format!(" Wallpapers ({}) · {monitor} ", app.wallpapers.len());
+    let list = List::new(items)
+        .block(Block::default().borders(Borders::ALL).title(title))
+        .highlight_style(Style::default().add_modifier(Modifier::REVERSED))
+        .highlight_symbol("▶ ");
+    let mut state = ListState::default();
+    state.select(Some(app.selected));
+    f.render_stateful_widget(list, cols[0], &mut state);
+
+    // Right: the image itself above a short info box.
+    let right = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Min(3), Constraint::Length(5)])
+        .split(cols[1]);
+
+    let Some(w) = app.wallpapers.get(app.selected) else {
+        let p = Paragraph::new(format!("No images in {}", crate::wallpaper::wallpapers_dir().display()))
+            .block(Block::default().borders(Borders::ALL).title(" Preview "))
+            .style(Style::default().fg(Color::DarkGray));
+        f.render_widget(p, cols[1]);
+        return;
+    };
+
+    let dims = w.dims.map(|(x, y)| format!("{x}×{y}")).unwrap_or_else(|| "?".into());
+    let info = vec![
+        Line::from(Span::styled(w.name.clone(), Style::default().add_modifier(Modifier::BOLD))),
+        Line::from(Span::styled(format!("{dims} · {}", w.human_size()), Style::default().fg(Color::Gray))),
+        Line::from(Span::styled(
+            match app.renamed_to(&w.name) {
+                Some(to) => format!("N would rename to {to}"),
+                None => "name is clean".into(),
+            },
+            Style::default().fg(Color::DarkGray),
+        )),
+    ];
+    f.render_widget(Paragraph::new(info).block(Block::default().borders(Borders::ALL).title(" Info ")), right[1]);
+
+    let block = Block::default().borders(Borders::ALL).title(" Preview ");
+    let inner = block.inner(right[0]);
+    f.render_widget(block, right[0]);
+    match &mut app.wp_preview {
+        Some((path, proto)) if *path == w.path => {
+            f.render_stateful_widget(StatefulImage::default(), inner, proto);
+        }
+        _ => {
+            let msg = match app.thumbs.get(&w.path) {
+                Some(Err(e)) => format!("can't decode: {e}"),
+                _ => "loading…".into(),
+            };
+            f.render_widget(Paragraph::new(msg).style(Style::default().fg(Color::DarkGray)), inner);
+        }
+    }
 }
 
 fn draw_status_bar(f: &mut Frame, app: &App, area: Rect) {

@@ -23,19 +23,6 @@ pub enum Value {
     Text(String),
 }
 
-impl Value {
-    /// Short type tag for the UI.
-    pub fn kind(&self) -> &'static str {
-        match self {
-            Value::Int(_) => "int",
-            Value::Float(_) => "float",
-            Value::Bool(_) => "bool",
-            Value::Color(_) => "color",
-            Value::Text(_) => "text",
-        }
-    }
-}
-
 /// How a file separates keys from values.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Dialect {
@@ -198,7 +185,7 @@ fn quote(s: String, quoted: bool) -> String {
 }
 
 /// Format a float keeping at least one decimal place (so `1.0` stays a float).
-fn format_float(f: f64) -> String {
+pub fn format_float(f: f64) -> String {
     let s = format!("{f:.2}");
     let s = s.trim_end_matches('0');
     if s.ends_with('.') {

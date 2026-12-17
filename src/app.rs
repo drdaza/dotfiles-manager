@@ -1,14 +1,20 @@
 //! Application state and the actions wired to key presses.
 
+use std::collections::HashMap;
 use std::process::Command;
 
 use crate::backups::{self, Backup};
 use std::path::PathBuf;
 
-use crate::config::{dotfiles_dir, LinkStatus, Mapping, MAPPINGS};
-use crate::hypr::{self, General, NumField, Rgba};
+use crate::config::{LinkStatus, Mapping, MAPPINGS};
+use crate::hypr::Rgba;
 use crate::kitty::{self, ThemePreview};
-use crate::settings::{self, Dialect, Setting, Value};
+use crate::look::{Field, Kind, Look, Row};
+use crate::wallpaper::{self, Monitor, Thumbnails, Wallpaper};
+
+use ratatui_image::picker::Picker;
+use ratatui_image::protocol::StatefulProtocol;
+use image::RgbaImage;
 
 /// Which panel is currently focused.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -17,55 +23,11 @@ pub enum Tab {
     Backups,
     Appearance,
     Hyprland,
+    Wallpapers,
 }
 
 /// How far a page-jump moves the selection.
 const PAGE: usize = 10;
-
-/// One editable row in the Hyprland designer.
-#[derive(Clone, PartialEq, Eq)]
-pub enum HyprRow {
-    /// A numeric field (gaps, border size, gradient angle) — bespoke general.lua.
-    Num(NumField),
-    /// A gradient stop of the active border, by index — bespoke general.lua.
-    ActiveColor(usize),
-    /// The inactive border color — bespoke general.lua.
-    Inactive,
-    /// A non-selectable section header for the generic settings below it.
-    Header(String),
-    /// A generic setting from any other hypr-conf file, by index.
-    Generic(usize),
-}
-
-impl HyprRow {
-    /// Whether this row can hold the selection (headers cannot).
-    fn selectable(&self) -> bool {
-        !matches!(self, HyprRow::Header(_))
-    }
-}
-
-/// Round to two decimals, keeping float steps from accumulating drift.
-fn round2(f: f64) -> f64 {
-    (f * 100.0).round() / 100.0
-}
-
-/// The generic Hyprland config sources: every `hypr-conf/*.lua` except
-/// `general.lua`, which is handled by the bespoke gaps/border/gradient widgets.
-pub fn hypr_generic_sources() -> Vec<(PathBuf, Dialect)> {
-    let dir = dotfiles_dir().join("config/hypr/hypr-conf");
-    let mut files: Vec<PathBuf> = std::fs::read_dir(&dir)
-        .into_iter()
-        .flatten()
-        .flatten()
-        .map(|e| e.path())
-        .filter(|p| {
-            p.extension().is_some_and(|e| e == "lua")
-                && p.file_name().is_some_and(|n| n != "general.lua")
-        })
-        .collect();
-    files.sort();
-    files.into_iter().map(|p| (p, Dialect::Equals)).collect()
-}
 
 /// A destructive action awaiting y/n confirmation. Holds the backup index it
 /// applies to (the list is stable between prompt and confirmation).
@@ -73,6 +35,10 @@ pub fn hypr_generic_sources() -> Vec<(PathBuf, Dialect)> {
 pub enum Pending {
     Restore(usize),
     Delete(usize),
+    /// Rename all wallpapers to their normalized names.
+    Normalize,
+    /// Quitting with a live, unsaved Hyprland look: y keeps it, n reverts.
+    QuitLook,
 }
 
 /// A computed row in the Configs view: a mapping plus its current status.
@@ -92,18 +58,37 @@ pub struct App {
     pub current_theme: Option<String>,
     /// Cached color preview of the highlighted theme.
     pub theme_preview: Option<ThemePreview>,
-    /// Working (possibly edited) Hyprland general settings.
-    pub hypr_work: Option<General>,
-    /// Last-saved Hyprland settings, for dirty detection.
-    pub hypr_saved: Option<General>,
-    /// Generic settings from the other hypr-conf files (working copy).
-    pub hypr_settings: Vec<Setting>,
-    /// Last-saved generic settings, for dirty detection.
-    pub hypr_settings_saved: Vec<Setting>,
+    /// Working (possibly edited) Hyprland look; pushed live as it changes.
+    pub look: Option<Look>,
+    /// The look as saved in the dotfiles, for dirty detection and revert.
+    pub look_saved: Option<Look>,
+    /// Whether edits go straight to the running Hyprland.
+    pub live: bool,
+    /// Palette of the active kitty theme (preview window contents, color sync).
+    pub palette: Option<ThemePreview>,
+    /// Rendered look preview, keyed by everything that went into it.
+    pub look_img: Option<(String, StatefulProtocol)>,
+    /// Wallpaper scaled to the preview canvas, keyed by path and size.
+    pub look_bg: Option<(String, RgbaImage)>,
     /// Whether the selected color row is in channel-editing mode.
     pub editing_color: bool,
     /// Which RGBA channel (0..4) is being edited.
     pub color_channel: usize,
+    /// Images in `~/wallpapers/` (Wallpapers tab).
+    pub wallpapers: Vec<Wallpaper>,
+    /// Pending `(from, to)` renames that would normalize the names.
+    pub wp_renames: Vec<(String, String)>,
+    /// Connected monitors, and which one the Wallpapers tab targets.
+    pub monitors: Vec<Monitor>,
+    pub monitor: usize,
+    /// Configured wallpaper per monitor, from `hyprpaper.conf`.
+    pub wp_current: HashMap<PathBuf, Vec<String>>,
+    /// Background thumbnail decoder.
+    pub thumbs: Thumbnails,
+    /// Detected terminal graphics protocol + font size for previews.
+    pub picker: Picker,
+    /// Encoded preview of the highlighted wallpaper, keyed by its path.
+    pub wp_preview: Option<(PathBuf, StatefulProtocol)>,
     pub selected: usize,
     /// Transient one-line message shown in the status bar.
     pub message: String,
@@ -114,7 +99,7 @@ pub struct App {
 
 impl App {
     /// Build the app and take an initial snapshot of the filesystem.
-    pub fn new() -> Self {
+    pub fn new(picker: Picker) -> Self {
         let mut app = App {
             tab: Tab::Configs,
             configs: Vec::new(),
@@ -122,12 +107,22 @@ impl App {
             themes: Vec::new(),
             current_theme: None,
             theme_preview: None,
-            hypr_work: None,
-            hypr_saved: None,
-            hypr_settings: Vec::new(),
-            hypr_settings_saved: Vec::new(),
+            look: None,
+            look_saved: None,
+            live: true,
+            palette: None,
+            look_img: None,
+            look_bg: None,
             editing_color: false,
             color_channel: 0,
+            wallpapers: Vec::new(),
+            wp_renames: Vec::new(),
+            monitors: Vec::new(),
+            monitor: 0,
+            wp_current: HashMap::new(),
+            thumbs: Thumbnails::new(),
+            picker,
+            wp_preview: None,
             selected: 0,
             message: "ready".into(),
             pending: None,
@@ -146,59 +141,71 @@ impl App {
         self.backups = backups::list();
         self.themes = kitty::list_themes();
         self.current_theme = kitty::current_theme();
-        self.load_hypr();
+        self.palette = self.current_theme.as_deref().and_then(kitty::preview);
+        self.load_look();
+        self.load_wallpapers();
         self.clamp_selection();
         self.update_preview();
     }
 
-    /// Load Hyprland settings from disk, keeping any unsaved edits in progress.
-    fn load_hypr(&mut self) {
-        let keep_edits = self.hypr_dirty();
-        let disk = hypr::read().ok();
-        let generic = settings::load(&hypr_generic_sources());
-        self.hypr_saved = disk.clone();
-        self.hypr_settings_saved = generic.clone();
+    /// Load the Hyprland look from disk, keeping any unsaved edits in progress.
+    fn load_look(&mut self) {
+        let keep_edits = self.look_dirty();
+        let disk = Look::read().ok();
+        self.look_saved = disk.clone();
         if !keep_edits {
-            self.hypr_work = disk;
-            self.hypr_settings = generic;
+            self.look = disk;
         }
     }
 
-    /// Whether the working Hyprland settings differ from what's saved.
-    pub fn hypr_dirty(&self) -> bool {
-        let bespoke = matches!((&self.hypr_work, &self.hypr_saved), (Some(w), Some(s)) if w != s);
-        bespoke || self.hypr_settings != self.hypr_settings_saved
-    }
-
-    /// The editable rows of the Hyprland designer, in display order.
-    pub fn hypr_rows(&self) -> Vec<HyprRow> {
-        let Some(w) = &self.hypr_work else { return Vec::new() };
-        let mut rows = vec![
-            HyprRow::Header("general".into()),
-            HyprRow::Num(NumField::GapsIn),
-            HyprRow::Num(NumField::GapsOut),
-            HyprRow::Num(NumField::BorderSize),
-            HyprRow::Num(NumField::Angle),
-        ];
-        rows.extend((0..w.active_colors.len()).map(HyprRow::ActiveColor));
-        rows.push(HyprRow::Inactive);
-
-        // Generic settings, grouped by section with a header per group.
-        let mut last_section: Option<&str> = None;
-        for (i, s) in self.hypr_settings.iter().enumerate() {
-            let section = if s.section.is_empty() { "misc" } else { &s.section };
-            if last_section != Some(section) {
-                rows.push(HyprRow::Header(section.to_string()));
-                last_section = Some(section);
-            }
-            rows.push(HyprRow::Generic(i));
+    /// Re-scan wallpapers, monitors, and which wallpaper each monitor shows.
+    fn load_wallpapers(&mut self) {
+        self.wallpapers = wallpaper::list();
+        let names: Vec<String> = self.wallpapers.iter().map(|w| w.name.clone()).collect();
+        self.wp_renames = wallpaper::rename_plan(&names);
+        self.monitors = wallpaper::monitors();
+        self.monitor = self.monitor.min(self.monitors.len().saturating_sub(1));
+        self.wp_current.clear();
+        for (mon, path) in wallpaper::current(&self.monitors) {
+            self.wp_current.entry(path).or_default().push(mon);
         }
-        rows
     }
 
-    /// The currently highlighted Hyprland row.
-    pub fn current_row(&self) -> Option<HyprRow> {
-        self.hypr_rows().get(self.selected).cloned()
+    /// The monitor the Wallpapers tab currently targets.
+    pub fn target_monitor(&self) -> Option<&str> {
+        self.monitors.get(self.monitor).map(|m| m.name.as_str())
+    }
+
+    /// The normalized name `name` would be renamed to, if it changes.
+    pub fn renamed_to(&self, name: &str) -> Option<&str> {
+        self.wp_renames.iter().find(|(from, _)| from == name).map(|(_, to)| to.as_str())
+    }
+
+    /// Whether the working look differs from what's saved.
+    pub fn look_dirty(&self) -> bool {
+        matches!((&self.look, &self.look_saved), (Some(w), Some(s)) if w != s)
+    }
+
+    /// The Hyprland editor rows, in display order.
+    pub fn look_rows(&self) -> Vec<Row> {
+        self.look.as_ref().map(Look::rows).unwrap_or_default()
+    }
+
+    /// The highlighted Hyprland field, if the selection is on one.
+    pub fn current_field(&self) -> Option<Field> {
+        match self.look_rows().get(self.selected)? {
+            Row::Field(f) => Some(*f),
+            Row::Header(_) => None,
+        }
+    }
+
+    /// The wallpaper behind the target monitor, for the look preview.
+    pub fn desktop_wallpaper(&self) -> Option<PathBuf> {
+        let mon = self.target_monitor()?;
+        self.wp_current
+            .iter()
+            .find(|(_, mons)| mons.iter().any(|m| m == mon))
+            .map(|(p, _)| p.clone())
     }
 
     /// Number of rows in the currently focused list.
@@ -207,7 +214,8 @@ impl App {
             Tab::Configs => self.configs.len(),
             Tab::Backups => self.backups.len(),
             Tab::Appearance => self.themes.len(),
-            Tab::Hyprland => self.hypr_rows().len(),
+            Tab::Hyprland => self.look_rows().len(),
+            Tab::Wallpapers => self.wallpapers.len(),
         }
     }
 
@@ -217,6 +225,48 @@ impl App {
             Tab::Appearance => self.themes.get(self.selected).and_then(|n| kitty::preview(n)),
             _ => None,
         };
+        if self.tab == Tab::Hyprland {
+            if let Some(p) = self.desktop_wallpaper() {
+                self.thumbs.request(&p);
+            }
+        }
+        if self.tab == Tab::Wallpapers {
+            // Highlighted image first, then the rest, so the list warms up.
+            let paths: Vec<PathBuf> = self.wallpapers.iter().map(|w| w.path.clone()).collect();
+            if let Some(p) = paths.get(self.selected) {
+                self.thumbs.request(p);
+            }
+            for p in &paths {
+                self.thumbs.request(p);
+            }
+        }
+        self.poll_thumbnails();
+    }
+
+    /// Pick up decoded thumbnails and (re)build the highlighted image's preview.
+    /// Called every loop tick; cheap when nothing changed.
+    pub fn poll_thumbnails(&mut self) {
+        self.thumbs.collect();
+        let Some(path) = (self.tab == Tab::Wallpapers)
+            .then(|| self.wallpapers.get(self.selected))
+            .flatten()
+            .map(|w| w.path.clone())
+        else {
+            self.wp_preview = None;
+            return;
+        };
+        if self.wp_preview.as_ref().is_some_and(|(p, _)| *p == path) {
+            return;
+        }
+        self.wp_preview = match self.thumbs.get(&path) {
+            Some(Ok(img)) => Some((path, self.picker.new_resize_protocol(img.clone()))),
+            _ => None,
+        };
+    }
+
+    /// Whether a thumbnail is still decoding (the loop polls faster then).
+    pub fn loading(&self) -> bool {
+        self.thumbs.busy()
     }
 
     fn clamp_selection(&mut self) {
@@ -242,12 +292,12 @@ impl App {
         if len == 0 {
             return;
         }
-        let rows = (self.tab == Tab::Hyprland).then(|| self.hypr_rows());
+        let rows = (self.tab == Tab::Hyprland).then(|| self.look_rows());
         let mut idx = self.selected as i64;
         for _ in 0..len {
             idx = (idx + dir).rem_euclid(len as i64);
             match &rows {
-                Some(r) if !r[idx as usize].selectable() => continue,
+                Some(r) if matches!(r[idx as usize], Row::Header(_)) => continue,
                 _ => break,
             }
         }
@@ -277,14 +327,14 @@ impl App {
         if self.tab != Tab::Hyprland {
             return;
         }
-        let rows = self.hypr_rows();
+        let rows = self.look_rows();
         let len = rows.len();
         if len == 0 {
             return;
         }
         let mut idx = self.selected.min(len - 1);
         for _ in 0..len {
-            if rows[idx].selectable() {
+            if !matches!(rows[idx], Row::Header(_)) {
                 break;
             }
             idx = (idx + 1) % len;
@@ -297,7 +347,8 @@ impl App {
             Tab::Configs => Tab::Backups,
             Tab::Backups => Tab::Appearance,
             Tab::Appearance => Tab::Hyprland,
-            Tab::Hyprland => Tab::Configs,
+            Tab::Hyprland => Tab::Wallpapers,
+            Tab::Wallpapers => Tab::Configs,
         };
         self.selected = 0;
         self.editing_color = false;
@@ -309,8 +360,46 @@ impl App {
                 }
             }
         }
+        // Land on the target monitor's current wallpaper.
+        if self.tab == Tab::Wallpapers {
+            if let Some(mon) = self.target_monitor() {
+                let cur = self.wallpapers.iter().position(|w| {
+                    self.wp_current.get(&w.path).is_some_and(|m| m.iter().any(|x| x == mon))
+                });
+                self.selected = cur.unwrap_or(0);
+            }
+        }
         self.snap_selectable();
         self.update_preview();
+    }
+
+    /// Set the highlighted wallpaper on the target monitor.
+    pub fn apply_wallpaper(&mut self) {
+        let (Some(mon), Some(w)) = (self.monitors.get(self.monitor), self.wallpapers.get(self.selected)) else {
+            return;
+        };
+        self.message = match wallpaper::apply(mon, &w.path) {
+            Ok(msg) => format!("✓ {msg}"),
+            Err(e) => format!("✗ {e}"),
+        };
+        self.load_wallpapers();
+    }
+
+    /// Cycle which monitor the Wallpapers tab targets.
+    pub fn cycle_monitor(&mut self) {
+        if !self.monitors.is_empty() {
+            self.monitor = (self.monitor + 1) % self.monitors.len();
+            self.message = format!("target monitor: {}", self.monitors[self.monitor].name);
+        }
+    }
+
+    /// Ask to normalize all wallpaper names (sets a pending confirmation).
+    pub fn request_normalize(&mut self) {
+        if self.wp_renames.is_empty() {
+            self.message = "all wallpaper names are already clean".into();
+        } else {
+            self.pending = Some(Pending::Normalize);
+        }
     }
 
     /// Apply the highlighted kitty theme.
@@ -324,64 +413,44 @@ impl App {
                 Err(e) => format!("✗ {e}"),
             };
             self.current_theme = kitty::current_theme();
+            self.palette = self.current_theme.as_deref().and_then(kitty::preview);
         }
     }
 
     /// The color the highlighted row edits, if it is a color row.
     pub fn current_color(&self) -> Option<Rgba> {
-        match self.current_row()? {
-            HyprRow::ActiveColor(i) => self.hypr_work.as_ref()?.active_colors.get(i).copied(),
-            HyprRow::Inactive => self.hypr_work.as_ref().map(|w| w.inactive),
-            HyprRow::Generic(i) => match &self.hypr_settings.get(i)?.value {
-                Value::Color(c) => Some(*c),
-                _ => None,
-            },
-            _ => None,
-        }
+        self.look.as_ref()?.color(self.current_field()?)
     }
 
-    /// Adjust the highlighted row by `steps` (numbers slide, bools toggle).
-    pub fn hypr_adjust(&mut self, steps: i64) {
-        match self.current_row() {
-            Some(HyprRow::Num(field)) => {
-                if let Some(w) = self.hypr_work.as_mut() {
-                    w.set(field, w.get(field) + steps);
-                }
+    /// After any edit: send the look to Hyprland when live mode is on.
+    fn edited(&mut self) {
+        if !self.live {
+            return;
+        }
+        if let Some(look) = &self.look {
+            if let Err(e) = look.push_live() {
+                self.message = format!("✗ live update failed: {e}");
             }
-            Some(HyprRow::Generic(i)) => {
-                if let Some(s) = self.hypr_settings.get_mut(i) {
-                    // No range clamp: configs hold legitimately negative values
-                    // (e.g. sensitivity, force_default_wallpaper).
-                    match &mut s.value {
-                        Value::Int(n) => *n += steps,
-                        Value::Float(f) => *f = round2(*f + steps as f64 * 0.05),
-                        Value::Bool(b) if steps != 0 => *b = !*b,
-                        _ => {}
-                    }
-                }
+        }
+    }
+
+    /// h/l on the highlighted row: numbers slide, bools toggle, choices cycle.
+    pub fn look_adjust(&mut self, steps: i64, coarse: bool) {
+        let (Some(f), Some(look)) = (self.current_field(), self.look.as_mut()) else { return };
+        look.adjust(f, steps, coarse);
+        self.edited();
+    }
+
+    /// Enter on a row: open the picker for colors, toggle bools, cycle choices.
+    pub fn look_activate(&mut self) {
+        let Some(f) = self.current_field() else { return };
+        match f.kind() {
+            Kind::Color => {
+                self.editing_color = true;
+                self.color_channel = 0;
             }
-            _ => {}
-        }
-    }
-
-    /// Enter on a row: open the picker for colors, toggle bools.
-    pub fn hypr_activate(&mut self) {
-        match self.current_row() {
-            Some(HyprRow::ActiveColor(_) | HyprRow::Inactive) => self.begin_color_edit(),
-            Some(HyprRow::Generic(i)) => match self.hypr_settings.get_mut(i).map(|s| &mut s.value) {
-                Some(Value::Color(_)) => self.begin_color_edit(),
-                Some(Value::Bool(b)) => *b = !*b,
-                _ => {}
-            },
-            _ => {}
-        }
-    }
-
-    /// Enter channel-editing mode if the highlighted row is a color.
-    pub fn begin_color_edit(&mut self) {
-        if self.current_color().is_some() {
-            self.editing_color = true;
-            self.color_channel = 0;
+            Kind::Bool | Kind::Choice(_) => self.look_adjust(1, false),
+            Kind::Num { .. } => {}
         }
     }
 
@@ -397,60 +466,88 @@ impl App {
 
     /// Adjust the active channel of the highlighted color by `delta`.
     pub fn adjust_channel(&mut self, delta: i64) {
-        let Some(row) = self.current_row() else { return };
         let channel = self.color_channel;
-        let color: Option<&mut Rgba> = match row {
-            HyprRow::ActiveColor(i) => self.hypr_work.as_mut().and_then(|w| w.active_colors.get_mut(i)),
-            HyprRow::Inactive => self.hypr_work.as_mut().map(|w| &mut w.inactive),
-            HyprRow::Generic(i) => match self.hypr_settings.get_mut(i).map(|s| &mut s.value) {
-                Some(Value::Color(c)) => Some(c),
-                _ => None,
-            },
-            _ => None,
-        };
-        if let Some(c) = color {
+        let (Some(f), Some(look)) = (self.current_field(), self.look.as_mut()) else { return };
+        if let Some(c) = look.color_mut(f) {
             let v = (c.channel(channel) as i64 + delta).clamp(0, 255) as u8;
             c.set_channel(channel, v);
+            self.edited();
         }
     }
 
-    /// Write all changed Hyprland settings (generic + bespoke) and reload once.
-    pub fn apply_hypr(&mut self) {
-        if self.tab != Tab::Hyprland {
+    /// Recolor borders and shadow from the active kitty theme.
+    pub fn sync_kitty(&mut self) {
+        let (Some(p), Some(look)) = (&self.palette, self.look.as_mut()) else {
+            self.message = "no kitty theme active to sync from".into();
+            return;
+        };
+        look.sync_kitty(p);
+        self.message = format!(
+            "colors from {} — a keep · z revert",
+            self.current_theme.as_deref().unwrap_or("kitty")
+        );
+        self.edited();
+    }
+
+    /// Turn live mode on/off. Turning it off puts the saved look back on the
+    /// desktop; turning it on shows the working look.
+    pub fn toggle_live(&mut self) {
+        self.live = !self.live;
+        let shown = if self.live { &self.look } else { &self.look_saved };
+        let res = shown.as_ref().map(Look::push_live);
+        self.message = match res {
+            Some(Err(e)) => format!("✗ {e}"),
+            _ if self.live => "live: edits show on the desktop as you make them".into(),
+            _ => "live off: edits only show in the preview".into(),
+        };
+    }
+
+    /// Keep the look: write it to the dotfiles (and make sure it's live).
+    pub fn keep_look(&mut self) {
+        let (Some(look), Some(saved)) = (&self.look, &self.look_saved) else { return };
+        if look == saved {
+            self.message = "nothing to keep — no changes".into();
             return;
         }
-        // Generic settings: write only the ones whose value changed.
-        let mut failed = 0;
-        for (cur, saved) in self.hypr_settings.iter().zip(self.hypr_settings_saved.iter()) {
-            if cur.value != saved.value && settings::write_value(cur, &cur.value).is_err() {
-                failed += 1;
-            }
-        }
-        // Bespoke general.lua (gaps, border, gradient) + the single reload.
-        let reload = match &self.hypr_work {
-            Some(w) => match hypr::apply(w) {
-                Ok(m) => m,
-                Err(e) => format!("general.lua: {e}"),
-            },
-            None => "no general.lua".into(),
+        let res = look.save(saved).and_then(|_| look.push_live());
+        self.message = match res {
+            Ok(()) => "✓ look saved to hypr-conf".into(),
+            Err(e) => format!("✗ {e}"),
         };
-        self.hypr_saved = self.hypr_work.clone();
-        self.hypr_settings_saved = self.hypr_settings.clone();
-        self.message = if failed > 0 {
-            format!("✗ {failed} setting(s) failed · {reload}")
-        } else {
-            format!("✓ {reload}")
+        // Re-read so line numbers and saved speeds match the files.
+        self.look = None;
+        self.look_saved = None;
+        self.load_look();
+    }
+
+    /// Throw away unsaved edits and put the saved look back on the desktop.
+    pub fn revert_look(&mut self) {
+        self.look = self.look_saved.clone();
+        self.editing_color = false;
+        self.message = match self.look.as_ref().map(Look::push_live) {
+            Some(Err(e)) => format!("✗ revert: {e}"),
+            _ => "reverted to the saved look".into(),
         };
     }
 
-    /// Discard unsaved Hyprland edits, restoring the last-saved values.
-    pub fn revert_hypr(&mut self) {
-        if self.tab == Tab::Hyprland {
-            self.hypr_work = self.hypr_saved.clone();
-            self.hypr_settings = self.hypr_settings_saved.clone();
-            self.editing_color = false;
-            self.message = "reverted edits".into();
+    /// q/Esc: quit, asking first if an unsaved look is live on the desktop.
+    pub fn request_quit(&mut self) {
+        if self.look_dirty() {
+            self.pending = Some(Pending::QuitLook);
+        } else {
+            self.should_quit = true;
         }
+    }
+
+    /// Answer to the quit prompt: keep (`true`) or revert the live look, then quit.
+    pub fn quit_with_look(&mut self, keep: bool) {
+        self.pending = None;
+        if keep {
+            self.keep_look();
+        } else {
+            self.revert_look();
+        }
+        self.should_quit = true;
     }
 
     /// Link (install) the selected config.
@@ -513,6 +610,23 @@ impl App {
         let result = match pending {
             Pending::Restore(i) => self.backups.get(i).map(|b| b.restore()),
             Pending::Delete(i) => self.backups.get(i).map(|b| b.delete()),
+            Pending::QuitLook => None,
+            Pending::Normalize => {
+                // Keep the highlight on the same picture across the rename.
+                let name = self.wallpapers.get(self.selected).map(|w| w.name.clone());
+                let res = wallpaper::normalize_all();
+                self.thumbs.clear();
+                self.wp_preview = None;
+                self.refresh();
+                if let Some(name) = name {
+                    let new = wallpaper::normalize(&name);
+                    if let Some(i) = self.wallpapers.iter().position(|w| w.name == new || w.name == name) {
+                        self.selected = i;
+                    }
+                }
+                self.update_preview();
+                Some(res)
+            }
         };
         if let Some(res) = result {
             self.message = match res {
@@ -540,6 +654,13 @@ impl App {
                 .backups
                 .get(i)
                 .map(|b| format!("Delete {}? This cannot be undone.  [y/N]", b.name)),
+            Pending::QuitLook => Some(
+                "Your Hyprland changes are live but not saved. Keep them? [y]es · [n]o, revert · any key: stay".into(),
+            ),
+            Pending::Normalize => Some(format!(
+                "Rename {} wallpaper(s) to the names shown after →? Updates hyprpaper.conf.  [y/N]",
+                self.wp_renames.len()
+            )),
         }
     }
 
@@ -549,8 +670,9 @@ impl App {
             Tab::Configs => "j/k move · l link · u unlink · r hyprctl reload · R refresh · Tab → Backups · q quit",
             Tab::Backups => "j/k move · n new · Enter restore · d delete · R refresh · Tab → Appearance · q quit",
             Tab::Appearance => "j/k move · PgUp/PgDn jump · Enter apply theme · R refresh · Tab → Hyprland · q quit",
-            Tab::Hyprland if self.editing_color => "j/k channel · h/l ±1 · H/L ±16 · Enter/Esc done · a apply+reload",
-            Tab::Hyprland => "j/k row · h/l ±1 · H/L ±5 · Enter edit/toggle · a apply+reload · z revert · Tab → Configs",
+            Tab::Hyprland if self.editing_color => "j/k channel · h/l ±1 · H/L ±16 · Enter/Esc done · a keep",
+            Tab::Hyprland => "j/k move · h/l change · H/L big step · Enter edit · s kitty colors · t live · a keep · z revert · Tab → Wallpapers",
+            Tab::Wallpapers => "j/k move · Enter set wallpaper · m monitor · N normalize names · R refresh · Tab → Configs · q quit",
         }
     }
 

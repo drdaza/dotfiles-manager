@@ -10,8 +10,11 @@ mod config;
 mod doctor;
 mod hypr;
 mod kitty;
+mod look;
+mod preview;
 mod settings;
 mod ui;
+mod wallpaper;
 
 use std::io::{self, Stdout};
 use std::time::Duration;
@@ -23,6 +26,7 @@ use crossterm::terminal::{
 };
 use ratatui::backend::CrosstermBackend;
 use ratatui::Terminal;
+use ratatui_image::picker::Picker;
 
 use app::App;
 
@@ -47,8 +51,12 @@ fn main() -> io::Result<()> {
         _ => {}
     }
 
+    // Ask the terminal which graphics protocol it speaks (kitty, sixel, …)
+    // before taking over the screen; fall back to unicode half-blocks.
+    let picker = Picker::from_query_stdio().unwrap_or_else(|_| Picker::from_fontsize((10, 20)));
+
     let mut terminal = setup_terminal()?;
-    let result = run(&mut terminal);
+    let result = run(&mut terminal, picker);
     restore_terminal(&mut terminal)?;
     result
 }
@@ -136,35 +144,44 @@ fn print_status() {
         themes.len()
     );
 
-    if let Ok(g) = hypr::read() {
-        println!("\nHyprland general (bespoke):");
-        println!("  gaps_in={}  gaps_out={}  border_size={}", g.gaps_in, g.gaps_out, g.border_size);
-        let active: Vec<String> = g.active_colors.iter().map(|c| c.to_lua()).collect();
-        println!("  active_border:   {} @{}°", active.join(" → "), g.active_angle);
-        println!("  inactive_border: {}", g.inactive.to_lua());
+    let walls = wallpaper::list();
+    let mut current: Vec<_> = wallpaper::current(&wallpaper::monitors()).into_iter().collect();
+    current.sort();
+    println!("\nWallpapers ({} in {}):", walls.len(), wallpaper::wallpapers_dir().display());
+    for (mon, path) in current {
+        println!("  {mon:<12} {}", path.display());
     }
 
-    let generic = settings::load(&app::hypr_generic_sources());
-    println!("\nHyprland generic settings ({}):", generic.len());
-    for s in &generic {
-        let v = match &s.value {
-            settings::Value::Int(n) => n.to_string(),
-            settings::Value::Float(f) => format!("{f}"),
-            settings::Value::Bool(b) => b.to_string(),
-            settings::Value::Color(c) => c.to_lua(),
-            settings::Value::Text(t) => format!("\"{t}\""),
-        };
-        println!("  {:<28} = {:<14} [{}]", s.path(), v, s.value.kind());
+    if let Ok(look) = look::Look::read() {
+        println!("\nHyprland look:");
+        for row in look.rows() {
+            match row {
+                look::Row::Header(name) => println!("  {name}"),
+                look::Row::Field(f) => {
+                    let v = match look.get(f) {
+                        Some(look::FieldValue::Num(n)) => format!("{n}"),
+                        Some(look::FieldValue::Bool(b)) => b.to_string(),
+                        Some(look::FieldValue::Color(c)) => c.to_lua(),
+                        Some(look::FieldValue::Choice(c)) => c,
+                        None => continue,
+                    };
+                    println!("    {:<18} {v}", f.label());
+                }
+            }
+        }
     }
 }
 
-fn run(terminal: &mut Tui) -> io::Result<()> {
-    let mut app = App::new();
+fn run(terminal: &mut Tui, picker: Picker) -> io::Result<()> {
+    let mut app = App::new(picker);
     while !app.should_quit {
-        terminal.draw(|f| ui::draw(f, &app))?;
+        app.poll_thumbnails();
+        terminal.draw(|f| ui::draw(f, &mut app))?;
 
-        // Poll so the loop stays responsive without busy-spinning.
-        if !event::poll(Duration::from_millis(200))? {
+        // Poll so the loop stays responsive without busy-spinning; tick
+        // faster while a wallpaper preview is decoding so it shows promptly.
+        let tick = if app.loading() { 30 } else { 200 };
+        if !event::poll(Duration::from_millis(tick))? {
             continue;
         }
         if let Event::Key(key) = event::read()? {
@@ -181,6 +198,16 @@ fn run(terminal: &mut Tui) -> io::Result<()> {
 /// confirmation and the currently focused tab.
 fn handle_key(app: &mut App, code: KeyCode) {
     use app::Tab;
+
+    // Quitting with a live, unsaved look: keep, revert, or stay.
+    if matches!(app.pending, Some(app::Pending::QuitLook)) {
+        match code {
+            KeyCode::Char('y') | KeyCode::Char('Y') => app.quit_with_look(true),
+            KeyCode::Char('n') | KeyCode::Char('N') => app.quit_with_look(false),
+            _ => app.cancel_pending(),
+        }
+        return;
+    }
 
     // A destructive action is awaiting confirmation: only y/n matter.
     if app.pending.is_some() {
@@ -202,7 +229,7 @@ fn handle_key(app: &mut App, code: KeyCode) {
             KeyCode::Char('h') | KeyCode::Left | KeyCode::Char('-') => app.adjust_channel(-1),
             KeyCode::Char('L') => app.adjust_channel(16),
             KeyCode::Char('H') => app.adjust_channel(-16),
-            KeyCode::Char('a') => app.apply_hypr(),
+            KeyCode::Char('a') => app.keep_look(),
             KeyCode::Enter | KeyCode::Esc => app.end_color_edit(),
             _ => {}
         }
@@ -211,7 +238,7 @@ fn handle_key(app: &mut App, code: KeyCode) {
 
     // Keys shared by every tab.
     match code {
-        KeyCode::Char('q') | KeyCode::Esc => app.should_quit = true,
+        KeyCode::Char('q') | KeyCode::Esc => app.request_quit(),
         KeyCode::Char('j') | KeyCode::Down => app.next(),
         KeyCode::Char('k') | KeyCode::Up => app.prev(),
         KeyCode::Tab | KeyCode::BackTab => app.switch_tab(),
@@ -240,13 +267,23 @@ fn handle_key(app: &mut App, code: KeyCode) {
                 _ => {}
             },
             Tab::Hyprland => match code {
-                KeyCode::Char('l') | KeyCode::Right | KeyCode::Char('+') => app.hypr_adjust(1),
-                KeyCode::Char('h') | KeyCode::Left | KeyCode::Char('-') => app.hypr_adjust(-1),
-                KeyCode::Char('L') => app.hypr_adjust(5),
-                KeyCode::Char('H') => app.hypr_adjust(-5),
-                KeyCode::Enter => app.hypr_activate(),
-                KeyCode::Char('a') => app.apply_hypr(),
-                KeyCode::Char('z') => app.revert_hypr(),
+                KeyCode::Char('l') | KeyCode::Right | KeyCode::Char('+') => app.look_adjust(1, false),
+                KeyCode::Char('h') | KeyCode::Left | KeyCode::Char('-') => app.look_adjust(-1, false),
+                KeyCode::Char('L') => app.look_adjust(1, true),
+                KeyCode::Char('H') => app.look_adjust(-1, true),
+                KeyCode::Enter => app.look_activate(),
+                KeyCode::Char('s') => app.sync_kitty(),
+                KeyCode::Char('t') => app.toggle_live(),
+                KeyCode::Char('a') => app.keep_look(),
+                KeyCode::Char('z') => app.revert_look(),
+                _ => {}
+            },
+            Tab::Wallpapers => match code {
+                KeyCode::Enter | KeyCode::Char('a') => app.apply_wallpaper(),
+                KeyCode::Char('m') => app.cycle_monitor(),
+                KeyCode::Char('N') => app.request_normalize(),
+                KeyCode::PageDown => app.page_down(),
+                KeyCode::PageUp => app.page_up(),
                 _ => {}
             },
         },

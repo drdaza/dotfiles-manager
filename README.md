@@ -19,17 +19,28 @@ separate repo so config files stay free of build artifacts.
   background/foreground and 16-color palette as live swatches, and apply one
   (rewrites the `include` line in `kitty.conf` and reloads running kitty via
   `SIGUSR1`).
-- **Hyprland designer** ✅ — two layers:
-  - _Bespoke (general.lua):_ `gaps_in`/`gaps_out`/`border_size`, gradient `angle`,
-    and the active-gradient + inactive border colors edited via an RGB picker,
-    with a **live mock-window preview**.
-  - _Generic engine:_ **every other** `hypr-conf/*.lua` setting (decoration
-    rounding/blur/opacity/shadow, cursor, input, layout, misc…) auto-exposed as
-    typed editors — number sliders, bool toggles, color picker — grouped by
-    section. ~50 settings with zero per-setting code.
-
-  `a` commits all changes (targeted line rewrites that preserve formatting) and
-  reloads Hyprland once.
+- **Hyprland look** ✅ — only the settings that change how the desktop looks,
+  grouped (Windows, Border, Opacity, Shadow, Blur, Animations), each with a
+  one-line explanation:
+  - **Live by default:** every change is pushed to the running Hyprland with
+    `hyprctl eval`, so your real desktop is the preview. `a` keeps the look
+    (writes only the changed lines to `hypr-conf/*.lua`, comments intact);
+    `z` reverts. Quitting with unsaved live changes asks keep / revert / stay.
+    `t` turns live off to experiment in the preview only.
+  - **Pixel preview:** three tiled windows drawn over your current wallpaper
+    at 1:1 pixel scale — gaps, border gradient, corner radius and shape,
+    shadow, opacity and blur use the real pixel values — shown as an image
+    (kitty graphics protocol).
+  - **Kitty sync:** `s` takes the border gradient, unfocused border and shadow
+    color from the active kitty theme so terminal and window chrome match.
+  - **Animations:** global switch, one duration scale for every animation,
+    and the window / workspace transition styles.
+- **Wallpapers** ✅ — browse `~/wallpapers/` with a real image preview (kitty
+  graphics protocol; sixel or half-blocks elsewhere), set one per monitor
+  (rewrites that monitor's `wallpaper { }` block in `hyprpaper.conf` and switches
+  the running hyprpaper over IPC — no restart), and normalize file names
+  (`toji-fushiguro-3440x1440-15235.png` → `toji-fushiguro.png`) with the conf
+  references updated to match.
 - Kitty beyond themes (font, opacity, padding) — _planned_.
 - Waybar — _planned_.
 
@@ -38,9 +49,9 @@ separate repo so config files stay free of build artifacts.
 `src/settings.rs` parses each config file into typed `Setting`s (`key = value`
 with an inferred `Int`/`Float`/`Bool`/`Color`/`Text` value and its source line),
 and writes a single value back by rewriting **just that line** — indentation,
-trailing commas, and comments are preserved. Numbers render as sliders, bools as
-toggles, colors open the RGB picker. The same engine will drive Kitty (a
-whitespace `key value` dialect) and more.
+trailing commas, and comments are preserved. The Hyprland tab reads
+`decoration.lua` through it and shows a curated subset (`src/look.rs`); the same
+engine will drive Kitty (a whitespace `key value` dialect) and more.
 
 ## System doctor (`doctor`) — freshness checks
 
@@ -110,7 +121,7 @@ Shared:
 | Key            | Action                   |
 | -------------- | ------------------------ |
 | `j` / `k` / ↑↓ | move selection           |
-| `Tab`          | switch Configs ↔ Backups |
+| `Tab`          | next tab                 |
 | `R`            | refresh from disk        |
 | `q` / `Esc`    | quit                     |
 
@@ -137,15 +148,17 @@ Appearance tab:
 | `PgUp` / `PgDn` | jump a page (169 themes)    |
 | `a` / `Enter`   | apply highlighted theme     |
 
-Hyprland tab (rows):
+Hyprland tab:
 
-| Key                | Action                                   |
-| ------------------ | ---------------------------------------- |
-| `h` / `l` (`←`/`→`)| adjust selected number ∓1                |
-| `H` / `L`          | adjust selected number ∓5                |
-| `Enter`            | edit highlighted color (channel mode)    |
-| `a`                | apply to `general.lua` + `hyprctl reload`|
-| `z`                | revert unsaved edits                     |
+| Key                 | Action                                          |
+| ------------------- | ----------------------------------------------- |
+| `h` / `l` (`←`/`→`) | change value (numbers step, toggles, choices)   |
+| `H` / `L`           | bigger step                                     |
+| `Enter`             | color picker / toggle / next choice             |
+| `s`                 | take colors from the active kitty theme         |
+| `t`                 | live on/off                                     |
+| `a`                 | keep: write changes to `hypr-conf/*.lua`        |
+| `z`                 | revert to the saved look                        |
 
 Hyprland tab (RGB picker — when editing a color):
 
@@ -155,11 +168,20 @@ Hyprland tab (RGB picker — when editing a color):
 | `h` / `l` (`←`/`→`)| slide value ∓1                  |
 | `H` / `L`          | slide value ∓16                 |
 | `Enter` / `Esc`    | leave the picker                |
-| `a`                | apply to `general.lua` + reload |
+| `a`                | keep the look                   |
 
 The picker draws a gradient slider bar per channel (the full 0–255 spectrum for
-that channel) with a caret at the current value; the right-hand mock-window
-preview updates live as you slide.
+that channel) with a caret at the current value; the preview (and, when live,
+the desktop) updates as you slide.
+
+Wallpapers tab (● = current on the target monitor, ○ = on another monitor):
+
+| Key             | Action                                          |
+| --------------- | ----------------------------------------------- |
+| `a` / `Enter`   | set highlighted wallpaper on the target monitor |
+| `m`             | cycle target monitor                            |
+| `N`             | normalize all file names (confirm)              |
+| `PgUp` / `PgDn` | jump a page                                     |
 
 ## Roadmap
 

@@ -7,6 +7,9 @@ description = "A Ratatui TUI for managing dotfiles symlinks, backups, and reload
 [dependencies]
 ratatui = "0.29"
 crossterm = "0.29"
+ratatui-image = { version = "8", default-features = false, features = ["crossterm"] }
+# Only the formats wallpapers come in; skips image's heavy AVIF/rav1e default.
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp"] }
 
 [profile.release]
 strip = true
