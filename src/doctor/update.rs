@@ -471,8 +471,16 @@ fn step_upgrade(opts: &Options, on: bool) -> bool {
     // yay upgrades repo *and* AUR packages in one transaction and calls sudo
     // itself; plain pacman needs sudo in front. Either way it is -Syu: a bare
     // -Sy would leave the sync db ahead of what is installed.
-    let (bin, args): (&str, &[&str]) =
-        if have("yay") { ("yay", &["-Syu"]) } else { ("sudo", &["pacman", "-Syu"]) };
+    //
+    // `--answerupgrade None` pre-answers yay's "Packages to exclude" menu with
+    // "exclude nothing": excluding is a partial upgrade, and the menu's bare
+    // `==>` prompt reads like log output, so it left the routine looking hung.
+    let yay = have("yay");
+    let (bin, args): (&str, &[&str]) = if yay {
+        ("yay", &["-Syu", "--answerupgrade", "None"])
+    } else {
+        ("sudo", &["pacman", "-Syu"])
+    };
     println!("  $ {bin} {}", args.join(" "));
     println!("  (never a bare `-Sy`: a sync without an upgrade is a partial-upgrade trap)");
     if opts.dry_run {
@@ -482,12 +490,35 @@ fn step_upgrade(opts: &Options, on: bool) -> bool {
         println!("  Skipped — the system stays as it is.");
         return false;
     }
+    print_prompts_ahead(yay, on);
     match spawn(bin, args) {
         Ok(()) => true,
         Err(e) => {
             warn(&format!("upgrade did not complete: {e}"), on);
             false
         }
+    }
+}
+
+/// Tell the user which questions the upgrade will stop on. yay and pacman
+/// prompt with terse lines (`==>`, `[Y/n]`) that are easy to mistake for log
+/// output, and an unanswered one looks exactly like a hang.
+fn prompts_ahead(yay: bool) -> Vec<&'static str> {
+    let mut v = Vec::new();
+    if yay {
+        v.push("AUR \"Diffs to show?\" / \"Packages to cleanBuild?\" — Enter (or N) skips them");
+    }
+    v.push("your sudo password");
+    v.push("\":: Proceed with installation? [Y/n]\" — Enter confirms");
+    v.push("watch the DKMS lines: nvidia must build for the new kernel");
+    v
+}
+
+fn print_prompts_ahead(yay: bool, on: bool) {
+    println!();
+    warn("the upgrade waits for input — a line ending in `==>` or `[Y/n]` is a question:", on);
+    for p in prompts_ahead(yay) {
+        println!("    · {p}");
     }
 }
 
@@ -733,6 +764,13 @@ fn spawn_with_env(bin: &str, args: &[&str], on: bool) -> Result<(), String> {
 mod tests {
     use super::*;
     use crate::doctor::time::{days_from_civil, DAY};
+
+    #[test]
+    fn prompts_ahead_mentions_aur_menus_only_with_yay() {
+        assert!(prompts_ahead(true).iter().any(|p| p.contains("AUR")));
+        assert!(!prompts_ahead(false).iter().any(|p| p.contains("AUR")));
+        assert!(prompts_ahead(false).iter().any(|p| p.contains("sudo")));
+    }
 
     /// A trimmed copy of the real feed: two items, HTML-escaped titles, a
     /// `<description>` full of entity-encoded markup, and a self-closing
