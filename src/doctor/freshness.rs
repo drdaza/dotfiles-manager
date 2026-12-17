@@ -364,7 +364,105 @@ pub fn judge_pacnew(files: &[&str]) -> Check {
             sorted.join(", ")
         ),
     )
-    .fix("sudo DIFFPROG=nvim pacdiff")
+    // Not `pacdiff`: its (O)verwrite once replaced this machine's mirrorlist,
+    // pacman.conf and locale.gen with the stock templates. `update` classifies
+    // each file first and never offers overwrite for hand-edited ones.
+    .fix("dotfiles-manager update")
+}
+
+// ---------------------------------------------------------------------------
+// pacman still usable (mirrorlist servers, multilib)
+// ---------------------------------------------------------------------------
+
+/// pacman's main config.
+const PACMAN_CONF: &str = "/etc/pacman.conf";
+/// Where `update` keeps the pre-reflector copy of the mirror list.
+const MIRRORLIST_BAK: &str = "/etc/pacman.d/mirrorlist.bak";
+
+/// Whether the mirror list still has a server pacman can use.
+///
+/// A `.pacnew` mirrorlist is an all-commented template; overwriting the live
+/// list with it leaves pacman with "no servers configured for repository".
+pub fn mirrorlist_servers() -> Check {
+    let text = fs::read_to_string(MIRRORLIST).ok();
+    judge_mirrorlist_servers(text.as_deref(), Path::new(MIRRORLIST_BAK).is_file())
+}
+
+/// Count uncommented `Server = …` lines.
+pub fn count_servers(mirrorlist: &str) -> usize {
+    mirrorlist
+        .lines()
+        .map(str::trim)
+        .filter(|l| {
+            l.split_once('=')
+                .is_some_and(|(k, v)| k.trim() == "Server" && !v.trim().is_empty())
+        })
+        .count()
+}
+
+/// Apply the "at least one server" rule. `text` is `None` when unreadable.
+pub fn judge_mirrorlist_servers(text: Option<&str>, bak_exists: bool) -> Check {
+    let name = "mirrorlist servers";
+    let Some(text) = text else {
+        return Check::warn(name, format!("cannot read {MIRRORLIST}"));
+    };
+    match count_servers(text) {
+        0 => {
+            let fix = if bak_exists {
+                format!("sudo cp {MIRRORLIST_BAK} {MIRRORLIST}")
+            } else {
+                "sudo systemctl start reflector.service".to_string()
+            };
+            Check::problem(
+                name,
+                format!(
+                    "no uncommented `Server =` line in {MIRRORLIST} — pacman cannot download \
+                     anything (was it overwritten by mirrorlist.pacnew?)"
+                ),
+            )
+            .fix(&fix)
+        }
+        n => Check::ok(name, format!("{n} active server(s)")),
+    }
+}
+
+/// Whether `[multilib]` is enabled when 32-bit packages depend on it.
+pub fn multilib_repo() -> Check {
+    let conf = fs::read_to_string(PACMAN_CONF).ok();
+    let pkgs = run("pacman", &["-Qq"]).ok().map(|o| o.stdout);
+    judge_multilib(conf.as_deref(), pkgs.as_deref())
+}
+
+/// Whether a pacman.conf has an uncommented `[multilib]` section header.
+pub fn has_multilib(conf: &str) -> bool {
+    conf.lines().any(|l| l.trim() == "[multilib]")
+}
+
+/// Apply the multilib rule: any installed `lib32-` package needs the repo, or
+/// the next `-Syu` cannot upgrade it (and anything depending on it).
+pub fn judge_multilib(conf: Option<&str>, installed: Option<&str>) -> Check {
+    let name = "multilib repo";
+    let Some(conf) = conf else {
+        return Check::warn(name, format!("cannot read {PACMAN_CONF}"));
+    };
+    let lib32 = installed
+        .map(|p| p.lines().filter(|l| l.trim().starts_with("lib32-")).count())
+        .unwrap_or(0);
+    match (has_multilib(conf), lib32) {
+        (true, _) => Check::ok(name, "enabled"),
+        (false, 0) if installed.is_none() => {
+            Check::ok(name, "not enabled (installed packages unknown)")
+        }
+        (false, 0) => Check::ok(name, "not enabled, no lib32- packages installed"),
+        (false, n) => Check::problem(
+            name,
+            format!(
+                "[multilib] is commented out in {PACMAN_CONF} but {n} lib32- package(s) are \
+                 installed — they can no longer be upgraded (was it overwritten by pacman.conf.pacnew?)"
+            ),
+        )
+        .fix("sudoedit /etc/pacman.conf  # uncomment [multilib] and its Include line"),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -717,7 +815,54 @@ mod tests {
         assert_eq!(c.status, Status::Warn);
         // Sorted, counted, and both paths named.
         assert!(c.detail.starts_with("2 unmerged: /etc/locale.gen.pacnew, /etc/pacman.conf.pacnew"), "{}", c.detail);
-        assert!(c.fix.as_deref().unwrap_or("").contains("pacdiff"));
+        // Never point at a blind pacdiff run.
+        assert!(!c.fix.as_deref().unwrap_or("").contains("pacdiff"));
+        assert_eq!(c.fix.as_deref(), Some("dotfiles-manager update"));
+    }
+
+    /// The stock template a `mirrorlist.pacnew` ships: every server commented.
+    const MIRRORLIST_TEMPLATE: &str = "##\n## Arch Linux repository mirrorlist\n##\n\n\
+## Worldwide\n#Server = https://geo.mirror.pkgbuild.com/$repo/os/$arch\n\
+#Server = https://mirror.rackspace.com/archlinux/$repo/os/$arch\n";
+
+    #[test]
+    fn mirrorlist_needs_an_uncommented_server() {
+        assert_eq!(count_servers(MIRRORLIST_TEMPLATE), 0);
+        let live = "# reflector output\nServer = https://a.example/$repo/os/$arch\n  Server=https://b.example/$repo/os/$arch\n#Server = https://c\nServer =\n";
+        assert_eq!(count_servers(live), 2);
+
+        let c = judge_mirrorlist_servers(Some(live), false);
+        assert_eq!(c.status, Status::Ok);
+        assert!(c.detail.starts_with("2 "), "{}", c.detail);
+
+        // The template: red, and the fix restores the backup when there is one.
+        let c = judge_mirrorlist_servers(Some(MIRRORLIST_TEMPLATE), true);
+        assert_eq!(c.status, Status::Problem);
+        assert!(c.fix.as_deref().unwrap().contains("mirrorlist.bak"));
+        let c = judge_mirrorlist_servers(Some(MIRRORLIST_TEMPLATE), false);
+        assert!(c.fix.as_deref().unwrap().contains("reflector"));
+
+        assert_eq!(judge_mirrorlist_servers(None, true).status, Status::Warn);
+    }
+
+    #[test]
+    fn multilib_required_only_with_lib32_packages() {
+        let enabled = "[options]\nArchitecture = auto\n\n[core]\nInclude = /etc/pacman.d/mirrorlist\n\n[multilib]\nInclude = /etc/pacman.d/mirrorlist\n";
+        let stock = "[options]\n\n[core]\nInclude = /etc/pacman.d/mirrorlist\n\n#[multilib]\n#Include = /etc/pacman.d/mirrorlist\n";
+        assert!(has_multilib(enabled));
+        assert!(!has_multilib(stock));
+
+        let pkgs = "base\nlib32-glibc\nlib32-nvidia-utils\nsteam\n";
+        assert_eq!(judge_multilib(Some(enabled), Some(pkgs)).status, Status::Ok);
+        let c = judge_multilib(Some(stock), Some(pkgs));
+        assert_eq!(c.status, Status::Problem);
+        assert!(c.detail.contains("2 lib32-"), "{}", c.detail);
+        assert!(c.fix.as_deref().unwrap().contains("[multilib]"));
+
+        // No 32-bit packages, or unknown: commented multilib is fine.
+        assert_eq!(judge_multilib(Some(stock), Some("base\nlinux\n")).status, Status::Ok);
+        assert_eq!(judge_multilib(Some(stock), None).status, Status::Ok);
+        assert_eq!(judge_multilib(None, Some(pkgs)).status, Status::Warn);
     }
 
     #[test]

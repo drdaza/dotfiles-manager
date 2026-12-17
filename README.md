@@ -79,6 +79,8 @@ Phase 1 covers the *freshness* group:
 | mirrorlist age         | mtime of `/etc/pacman.d/mirrorlist` + `reflector.timer`            | >30 d warn             |
 | reboot required        | `uname -r` vs `pacman -Q linux`, `/usr/lib/modules/<running>`, and `/proc/driver/nvidia/version` vs `nvidia-open-dkms` | any mismatch = red |
 | `.pacnew` files        | `find /etc -name '*.pacnew'`                                        | any = warn             |
+| mirrorlist servers     | uncommented `Server =` lines in `/etc/pacman.d/mirrorlist`         | none = red             |
+| multilib repo          | `[multilib]` in `/etc/pacman.conf` vs `lib32-*` in `pacman -Qq`     | missing while lib32 installed = red |
 | orphan packages        | `pacman -Qdtq`                                                     | listed only — **never** auto-removable |
 | pacman cache size      | `du -sk /var/cache/pacman/pkg` + `paccache.timer`                   | >5 GiB warn            |
 | failed units           | `systemctl --failed`, `systemctl --user --failed`                   | any = red              |
@@ -101,6 +103,25 @@ the reason — never to a silent "ok".
   date crate).
 - `report.rs` — the colourised writer (respects `NO_COLOR` and non-TTY output)
   and the hand-rolled JSON.
+
+### `update` and `.pacnew` files
+
+`dotfiles-manager update [--dry-run] [--yes]` runs the maintenance routine
+(news gate → mirrors → `-Syu` → cache → `.pacnew` → reboot check → orphans).
+Each `.pacnew` is classified before anything is offered:
+
+- `mirrorlist.pacnew` → **discard**: an all-commented template; only
+  `sudo rm` is offered (own `y/N`, not covered by `--yes`).
+- hand-edited configs (`pacman.conf`, `locale.gen`, `fstab`, `sudoers`,
+  `mkinitcpio.conf`, `default/grub`, …) → **review only**: a `diff -u` /
+  `nvim -d` command is printed; overwrite is never offered, since it loses
+  `[multilib]`, enabled locales, mounts, etc.
+- anything else → `sudo DIFFPROG=nvim pacdiff`, with its keys explained first.
+  pacdiff is withheld while a review-only file is pending.
+
+Afterwards (also in `--dry-run`) a read-only check confirms the mirrorlist
+still has servers and `[multilib]` is enabled if `lib32-` packages are
+installed, printing the fix if not.
 
 Not yet implemented: the **Arch news** check (needs network + an RSS parser),
 config health, disk/stale detection and the `update` routine.

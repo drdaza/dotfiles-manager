@@ -19,6 +19,12 @@
 //!   *add* (reflector, the upgrade). It deliberately does **not** cover the
 //!   steps that delete files (`paccache`) or rewrite configs (`pacdiff`), and
 //!   it never answers the news gate.
+//! * **`.pacnew` files are classified first.** `mirrorlist.pacnew` is only
+//!   ever deleted (it is an all-commented template); hand-edited configs
+//!   (`pacman.conf`, `locale.gen`, `fstab`, …) are shown with a diff command
+//!   and never offered for overwrite; pacdiff is offered only when every
+//!   pending file is safe for it. Afterwards a read-only check confirms pacman
+//!   still has servers and `[multilib]`.
 //! * **`--dry-run` runs nothing at all** — it prints every command it would
 //!   offer, in order, and asks nothing.
 
@@ -98,6 +104,9 @@ pub fn run_update(opts: &Options) -> i32 {
     // 4 — cache, 5 — .pacnew: cleanup after the upgrade, never automatic.
     step_cache(opts, on);
     step_pacnew(opts, on);
+    if !sanity_after_pacnew(on) {
+        exit = exit.max(EXIT_ATTENTION);
+    }
 
     // 6 — did that upgrade leave the running kernel behind?
     if step_reboot(opts, on) {
@@ -557,10 +566,69 @@ fn step_cache(opts: &Options, on: bool) {
 // 5. .pacnew
 // ---------------------------------------------------------------------------
 
+/// The `.pacnew` a fresh `pacman-mirrorlist` ships: always all-commented.
+const MIRRORLIST_PACNEW: &str = "/etc/pacman.d/mirrorlist.pacnew";
+
+/// Configs that are edited by hand on any working install. Their `.pacnew` is
+/// the package default *without* those edits, so overwriting loses them —
+/// which is how this machine lost `[multilib]` and every enabled locale.
+const HAND_EDITED: &[(&str, &str)] = &[
+    ("/etc/pacman.conf", "enabled repos such as [multilib], ParallelDownloads, Color"),
+    ("/etc/locale.gen", "the locales you enabled (glibc regenerates only those)"),
+    ("/etc/fstab", "every mount, including the root filesystem"),
+    ("/etc/crypttab", "your encrypted volumes"),
+    ("/etc/sudoers", "your sudo rules (edit only with visudo)"),
+    ("/etc/mkinitcpio.conf", "your initramfs HOOKS/MODULES (e.g. nvidia, encrypt)"),
+    ("/etc/default/grub", "your kernel command line and GRUB settings"),
+    ("/etc/makepkg.conf", "your build flags and MAKEFLAGS"),
+    ("/etc/hosts", "your host entries"),
+    ("/etc/hostname", "the machine's name"),
+    ("/etc/locale.conf", "your LANG setting"),
+    ("/etc/vconsole.conf", "your console keymap and font"),
+    ("/etc/ssh/sshd_config", "your SSH server settings"),
+    ("/etc/passwd", "user accounts"),
+    ("/etc/group", "group memberships"),
+    ("/etc/shadow", "password hashes"),
+    ("/etc/gshadow", "group passwords"),
+    ("/etc/shells", "the list of login shells"),
+];
+
+/// What to do with one `.pacnew`.
+#[derive(Debug, PartialEq)]
+pub enum PacnewAction {
+    /// The new file is a template with nothing to merge; delete it.
+    Discard,
+    /// A hand-edited config: show how to diff it, never offer overwrite.
+    /// Carries what an overwrite would lose.
+    ReviewOnly(&'static str),
+    /// Anything else: pacdiff is reasonable, with its keys explained.
+    Merge,
+}
+
+/// Classify a `.pacnew` path. Pure: decides on the path alone.
+pub fn classify_pacnew(pacnew: &str) -> PacnewAction {
+    if pacnew == MIRRORLIST_PACNEW {
+        return PacnewAction::Discard;
+    }
+    let live = pacnew.strip_suffix(".pacnew").unwrap_or(pacnew);
+    match HAND_EDITED.iter().find(|(path, _)| *path == live) {
+        Some((_, loses)) => PacnewAction::ReviewOnly(loses),
+        None => PacnewAction::Merge,
+    }
+}
+
+/// The pacdiff key reminder printed before it is launched.
+pub const PACDIFF_KEYS: &str = "pacdiff keys: (V)iew diff · (S)kip · (R)emove the .pacnew · \
+     (O)verwrite = REPLACE your file with the package default — only for files you never edited";
+
 fn step_pacnew(opts: &Options, on: bool) {
     heading("5. .pacnew files", on);
     let files = match run("find", &["/etc", "-name", "*.pacnew"]) {
-        Ok(out) => out.lines().iter().map(|l| l.to_string()).collect::<Vec<String>>(),
+        Ok(out) => {
+            let mut v = out.lines().iter().map(|l| l.to_string()).collect::<Vec<String>>();
+            v.sort_unstable();
+            v
+        }
         Err(e) => {
             warn(&format!("could not search /etc: {}", e.describe("find")), on);
             return;
@@ -570,15 +638,79 @@ fn step_pacnew(opts: &Options, on: bool) {
         println!("  None pending.");
         return;
     }
-    println!("  {} unmerged — your edits and the new defaults have diverged:", files.len());
+    println!("  {} unmerged — classified before anything is offered:", files.len());
+
+    let mut discard: Vec<&str> = Vec::new();
+    let mut review: Vec<&str> = Vec::new();
+    let mut merge: Vec<&str> = Vec::new();
     for f in &files {
-        println!("    · {f}");
+        match classify_pacnew(f) {
+            PacnewAction::Discard => {
+                println!("    · {f}  [discard] stock template, every server commented out");
+                discard.push(f);
+            }
+            PacnewAction::ReviewOnly(loses) => {
+                println!("    · {f}  [review only] overwriting loses {loses}");
+                review.push(f);
+            }
+            PacnewAction::Merge => {
+                println!("    · {f}  [merge] package default changed");
+                merge.push(f);
+            }
+        }
     }
-    if !have("pacdiff") {
-        println!("  `pacdiff` not installed (pacman-contrib); merge them by hand.");
+
+    // Discard: the live mirrorlist is reflector's; the template adds nothing.
+    for f in &discard {
+        println!();
+        println!("  {f}: NEVER overwrite the live list with it — pacman would have no servers.");
+        println!("  $ sudo rm {f}");
+        if opts.dry_run {
+            continue;
+        }
+        if opts.assume_yes {
+            println!("  --yes does not cover deletions; asking anyway.");
+        }
+        if confirm(&format!("Delete {f}?"), false, on) {
+            if let Err(e) = spawn("sudo", &["rm", f]) {
+                warn(&format!("rm failed: {e}"), on);
+            }
+        } else {
+            println!("  Kept.");
+        }
+    }
+
+    // Review only: printed, never offered.
+    if !review.is_empty() {
+        println!();
+        warn("hand-edited configs: merge the new lines in by hand, never overwrite", on);
+        for f in &review {
+            let live = f.strip_suffix(".pacnew").unwrap_or(f);
+            println!("  $ diff -u {live} {f}        # see what changed");
+            println!("  $ sudo nvim -d {live} {f}   # copy wanted lines into {live}, then: sudo rm {f}");
+        }
+    }
+
+    if merge.is_empty() {
+        return;
+    }
+    println!();
+    // pacdiff walks *every* .pacnew; with a hand-edited one still pending, one
+    // wrong key would overwrite it. Offer per-file commands instead.
+    if !review.is_empty() || !have("pacdiff") {
+        if review.is_empty() {
+            println!("  `pacdiff` not installed (pacman-contrib); merge them by hand:");
+        } else {
+            println!("  pacdiff withheld: it would also offer to overwrite the files above. Merge by hand:");
+        }
+        for f in &merge {
+            let live = f.strip_suffix(".pacnew").unwrap_or(f);
+            println!("  $ sudo nvim -d {live} {f}");
+        }
         return;
     }
     println!("  $ sudo DIFFPROG=nvim pacdiff");
+    println!("  {PACDIFF_KEYS}");
     if opts.dry_run {
         return;
     }
@@ -586,13 +718,33 @@ fn step_pacnew(opts: &Options, on: bool) {
     if opts.assume_yes {
         println!("  --yes does not cover config merges; asking anyway.");
     }
-    if !confirm("Review them with pacdiff now?", false, on) {
+    if confirm("Review them with pacdiff now?", false, on) {
+        if let Err(e) = spawn_with_env("sudo", &["DIFFPROG=nvim", "pacdiff"], on) {
+            warn(&format!("pacdiff failed: {e}"), on);
+        }
+    } else {
         println!("  Skipped — nothing was merged.");
-        return;
     }
-    if let Err(e) = spawn_with_env("sudo", &["DIFFPROG=nvim", "pacdiff"], on) {
-        warn(&format!("pacdiff failed: {e}"), on);
+}
+
+/// Read-only, run even in `--dry-run`: is pacman still usable after the
+/// `.pacnew` step? Returns false if it is not.
+fn sanity_after_pacnew(on: bool) -> bool {
+    let checks = [freshness::mirrorlist_servers(), freshness::multilib_repo()];
+    println!();
+    println!("  pacman still usable?");
+    for c in &checks {
+        match c.status {
+            Status::Ok => println!("  ✔ {}: {}", c.name, c.detail),
+            _ => {
+                attention(&format!("{}: {}", c.name, c.detail), on);
+                if let Some(fix) = &c.fix {
+                    println!("  $ {fix}");
+                }
+            }
+        }
     }
+    checks.iter().all(|c| c.status == Status::Ok)
 }
 
 // ---------------------------------------------------------------------------
@@ -770,6 +922,34 @@ mod tests {
         assert!(prompts_ahead(true).iter().any(|p| p.contains("AUR")));
         assert!(!prompts_ahead(false).iter().any(|p| p.contains("AUR")));
         assert!(prompts_ahead(false).iter().any(|p| p.contains("sudo")));
+    }
+
+    #[test]
+    fn pacnew_classification() {
+        assert_eq!(classify_pacnew("/etc/pacman.d/mirrorlist.pacnew"), PacnewAction::Discard);
+        for f in [
+            "/etc/pacman.conf.pacnew",
+            "/etc/locale.gen.pacnew",
+            "/etc/fstab.pacnew",
+            "/etc/sudoers.pacnew",
+            "/etc/mkinitcpio.conf.pacnew",
+            "/etc/default/grub.pacnew",
+        ] {
+            assert!(matches!(classify_pacnew(f), PacnewAction::ReviewOnly(_)), "{f}");
+        }
+        match classify_pacnew("/etc/pacman.conf.pacnew") {
+            PacnewAction::ReviewOnly(loses) => assert!(loses.contains("multilib")),
+            other => panic!("{other:?}"),
+        }
+        match classify_pacnew("/etc/locale.gen.pacnew") {
+            PacnewAction::ReviewOnly(loses) => assert!(loses.contains("locales")),
+            other => panic!("{other:?}"),
+        }
+        // Matching is on the exact path, not a suffix.
+        assert_eq!(classify_pacnew("/etc/foo/pacman.conf.pacnew"), PacnewAction::Merge);
+        assert_eq!(classify_pacnew("/etc/pacman.d/mirrorlist.bak.pacnew"), PacnewAction::Merge);
+        assert_eq!(classify_pacnew("/etc/xdg/reflector/reflector.conf.pacnew"), PacnewAction::Merge);
+        assert!(PACDIFF_KEYS.contains("(O)verwrite"));
     }
 
     /// A trimmed copy of the real feed: two items, HTML-escaped titles, a

@@ -128,6 +128,8 @@ fn freshness_group() -> &'static [(&'static str, fn() -> Check)] {
         ("pending repo updates", freshness::pending_repo_updates),
         ("pending AUR updates", freshness::pending_aur_updates),
         ("mirrorlist age", freshness::mirrorlist_age),
+        ("mirrorlist servers", freshness::mirrorlist_servers),
+        ("multilib repo", freshness::multilib_repo),
         ("reboot required", freshness::reboot_required),
         (".pacnew files", freshness::pacnew_files),
         ("orphan packages", freshness::orphan_packages),
